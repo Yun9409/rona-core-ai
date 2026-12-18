@@ -947,24 +947,142 @@ export function estimateLiteRtTextTokens(text: string): number {
   return Math.max(1, Math.ceil(cjkCount * 1.25 + otherCount * 0.35));
 }
 
+const SYSTEM_RULE_MARKERS = [
+  '[출력 형식 및 문체 규칙]',
+  '[출력 형식]',
+  '[배치 및 중첩 금지 원칙]',
+  '[사용자(USER) 사칭 및 대리 서술 절대 금지 원칙]',
+  '[USER 사칭 방지]',
+  '[USER 사칭 금지]',
+];
+
+type SystemSectionKind =
+  | 'dynamic_context'
+  | 'general'
+  | 'mes_example'
+  | 'post_history'
+  | 'always_on_lore'
+  | 'rule';
+
+interface SystemPromptSection {
+  kind: SystemSectionKind;
+  label: string;
+  content: string;
+}
+
+const GENERAL_SECTION_MARKERS = [
+  '[사용자 페르소나]',
+  '[캐릭터 이름]',
+  '[캐릭터 설명]',
+  '[추가 캐릭터 정보]',
+  '[성격]',
+  '[시나리오]',
+  '[응답 언어]',
+  '[활성화된 RisuP 설정]',
+  '[적용 프리셋]',
+  '[그룹 롤플레잉 규칙]',
+  '[공유 세계관:',
+  '[현재 그룹 시나리오]',
+  '[현재 발언 캐릭터:',
+  '[함께 있는 다른 캐릭터들]',
+  '[작가의 노트]',
+  '[활성 세계관 · 로어북]',
+];
+
+const ALWAYS_ON_LORE_MARKERS = ['[핵심 고정 설정 · 로어북]'];
+const MES_EXAMPLE_MARKERS = ['[예시 대화]'];
+const POST_HISTORY_MARKERS = ['[대화 후 지시문]', '[사후 지시문]', '[추가 지시문]'];
+const DYNAMIC_CONTEXT_MARKERS = [
+  '<turn_context>',
+  '[활성 로어북 · RAG 컨텍스트]',
+  '[장기기억 · 이전 대화 요약]',
+];
+
+function detectTopLevelSection(
+  trimmed: string
+): { kind: SystemSectionKind; label: string } | null {
+  if (SYSTEM_RULE_MARKERS.some((m) => trimmed.startsWith(m))) {
+    return { kind: 'rule', label: '문체·사칭 규칙' };
+  }
+  if (ALWAYS_ON_LORE_MARKERS.some((m) => trimmed.startsWith(m))) {
+    return { kind: 'always_on_lore', label: '핵심 고정 설정 · 로어북' };
+  }
+  if (MES_EXAMPLE_MARKERS.some((m) => trimmed.startsWith(m))) {
+    return { kind: 'mes_example', label: '예시 대화' };
+  }
+  if (POST_HISTORY_MARKERS.some((m) => trimmed.startsWith(m))) {
+    return { kind: 'post_history', label: '대화 후 지시문' };
+  }
+  if (DYNAMIC_CONTEXT_MARKERS.some((m) => trimmed.startsWith(m))) {
+    return { kind: 'dynamic_context', label: '동적 컨텍스트' };
+  }
+  if (GENERAL_SECTION_MARKERS.some((m) => trimmed.startsWith(m))) {
+    return { kind: 'general', label: '기본 시스템 프롬프트' };
+  }
+  return null;
+}
+
+function splitSystemPromptSections(text: string): SystemPromptSection[] {
+  const clean = (text || '').trim();
+  if (!clean) return [];
+  const paragraphs = clean.split(/\n{2,}/);
+  const sections: SystemPromptSection[] = [];
+  let inTurnContext = false;
+
+  for (const rawPara of paragraphs) {
+    const trimmed = rawPara.trim();
+    if (!trimmed) continue;
+
+    if (inTurnContext) {
+      const prev = sections[sections.length - 1];
+      if (prev && prev.kind === 'dynamic_context') {
+        prev.content = `${prev.content}\n\n${trimmed}`;
+      } else {
+        sections.push({ kind: 'dynamic_context', label: '동적 컨텍스트', content: trimmed });
+      }
+      if (trimmed.includes('</turn_context>')) {
+        inTurnContext = false;
+      }
+      continue;
+    }
+
+    const detected = detectTopLevelSection(trimmed);
+    if (detected) {
+      if (trimmed.startsWith('<turn_context>') && !trimmed.includes('</turn_context>')) {
+        inTurnContext = true;
+      }
+      const prev = sections[sections.length - 1];
+      if (prev && prev.kind === detected.kind && (detected.kind === 'general' || detected.kind === 'rule')) {
+        prev.content = `${prev.content}\n\n${trimmed}`;
+      } else {
+        sections.push({ kind: detected.kind, label: detected.label, content: trimmed });
+      }
+      continue;
+    }
+
+    // 멀티 문단 블록([핵심 고정 설정 · 로어북] 내부 여러 로어북, [예시 대화] 내부 여러 대사 등)은
+    // 다음 최상위 섹션 헤더가 나오기 전까지 현재 섹션에 그대로 귀속시킵니다.
+    const prev = sections[sections.length - 1];
+    if (prev && prev.kind !== 'rule') {
+      prev.content = `${prev.content}\n\n${trimmed}`;
+    } else {
+      sections.push({ kind: 'general', label: '기본 시스템 프롬프트', content: trimmed });
+    }
+  }
+
+  return sections;
+}
+
 function splitProtectedSystemRules(text: string): { body: string; protectedTail: string } {
   const clean = (text || '').trim();
   if (!clean) return { body: '', protectedTail: '' };
-  const ruleMarkers = [
-    '[출력 형식 및 문체 규칙]',
-    '[출력 형식]',
-    '[배치 및 중첩 금지 원칙]',
-    '[사용자(USER) 사칭 및 대리 서술 절대 금지 원칙]',
-    '[USER 사칭 방지]',
-    '[USER 사칭 금지]',
-  ];
   const paragraphs = clean.split(/\n{2,}/);
   const bodyParts: string[] = [];
   const protectedParts: string[] = [];
   for (const para of paragraphs) {
     const trimmed = para.trim();
     if (!trimmed) continue;
-    if (ruleMarkers.some((marker) => trimmed.startsWith(marker))) {
+    if (SYSTEM_RULE_MARKERS.some((marker) => trimmed.startsWith(marker))) {
       protectedParts.push(trimmed);
     } else {
       bodyParts.push(trimmed);
@@ -973,6 +1091,86 @@ function splitProtectedSystemRules(text: string): { body: string; protectedTail:
   return {
     body: bodyParts.join('\n\n'),
     protectedTail: protectedParts.join('\n\n'),
+  };
+}
+
+function compactSystemInstructionWithProtection(
+  systemInstruction: string,
+  allowedTokens: number,
+  estimator: (s: string) => number
+): { text: string; compactedSections: string[] } {
+  const sections = splitSystemPromptSections(systemInstruction);
+  if (sections.length === 0) {
+    return { text: systemInstruction, compactedSections: [] };
+  }
+
+  const joinSections = () =>
+    sections
+      .map((s) => s.content.trim())
+      .filter(Boolean)
+      .join('\n\n');
+
+  if (estimator(joinSections()) <= allowedTokens) {
+    return { text: joinSections(), compactedSections: [] };
+  }
+
+  const compactedSections: string[] = [];
+  const passOrder: SystemSectionKind[][] = [
+    ['dynamic_context'],
+    ['general'],
+    ['mes_example', 'post_history'],
+    ['always_on_lore'],
+    ['rule'],
+  ];
+
+  for (const kinds of passOrder) {
+    const currentJoined = joinSections();
+    const currentTok = estimator(currentJoined);
+    if (currentTok <= allowedTokens) break;
+
+    const targets = sections.filter((s) => s.content.trim() && kinds.includes(s.kind));
+    if (targets.length === 0) continue;
+
+    const targetToks = targets.map((s) => estimator(s.content));
+    const tierTok = targetToks.reduce((a, b) => a + b, 0);
+    const otherTok = Math.max(0, currentTok - tierTok);
+    const availableForTier = allowedTokens - otherTok - 8;
+
+    if (availableForTier <= 48) {
+      for (const sec of targets) {
+        sec.content = '';
+        compactedSections.push(`${sec.label} (생략)`);
+      }
+      continue;
+    }
+
+    if (tierTok > availableForTier) {
+      for (let i = 0; i < targets.length; i++) {
+        const sec = targets[i];
+        const secTok = targetToks[i];
+        const share = Math.max(
+          48,
+          Math.floor((secTok / Math.max(1, tierTok)) * availableForTier)
+        );
+        if (secTok > share) {
+          sec.content = compactTextToTokenBudget(sec.content, share, estimator);
+          compactedSections.push(`${sec.label} (압축)`);
+        }
+      }
+    }
+  }
+
+  let finalText = joinSections();
+  if (estimator(finalText) > allowedTokens) {
+    finalText = compactTextToTokenBudget(finalText, allowedTokens, estimator);
+    if (compactedSections.length === 0) {
+      compactedSections.push('시스템 프롬프트 전체 (압축)');
+    }
+  }
+
+  return {
+    text: finalText,
+    compactedSections: Array.from(new Set(compactedSections)),
   };
 }
 
@@ -1056,6 +1254,7 @@ export interface ContextBudgetFitResult {
   messages: LlmChatMessage[];
   trimmedCount: number;
   systemCompacted: boolean;
+  compactedSections?: string[];
   estimatedInputTokens: number;
   inputBudget: number;
   effectiveContextSize: number;
@@ -1144,6 +1343,7 @@ export function fitMessagesToContextBudget(
 
   let nextSystem = systemInstruction;
   let systemCompacted = false;
+  let compactedSections: string[] = [];
   let sysTokens = rawSysTokens;
   const lastMsgTok = msgTokens[msgTokens.length - 1] || 0;
   const maxSysFraction =
@@ -1151,30 +1351,34 @@ export function fitMessagesToContextBudget(
       ? 0.5
       : strategy === 'compact_system'
         ? 0.55
-        : 0.68;
+        : 0.8;
   const maxSysCap = Math.max(256, Math.floor(inputBudget * maxSysFraction));
 
   if (sysTokens + Math.min(lastMsgTok, Math.floor(inputBudget * 0.35)) > inputBudget || (strategy === 'compact_system' && sysTokens > maxSysCap)) {
-    const allowedSys = Math.min(maxSysCap, Math.max(256, inputBudget - Math.min(lastMsgTok + 128, Math.floor(inputBudget * 0.45))));
+    const reservedForDialog = Math.min(
+      lastMsgTok + 96,
+      Math.floor(inputBudget * (strategy === 'compact_system' ? 0.45 : 0.35))
+    );
+    const allowedSys = Math.min(maxSysCap, Math.max(256, inputBudget - reservedForDialog));
     if (sysTokens > allowedSys) {
-      const { body, protectedTail } = splitProtectedSystemRules(systemInstruction);
-      if (protectedTail) {
-        const protectedTok = tokenEstimator(protectedTail) + 4;
-        if (protectedTok < allowedSys - 64 && body) {
-          const compactedBody = compactTextToTokenBudget(
-            body,
-            Math.max(64, allowedSys - protectedTok),
-            tokenEstimator
-          );
-          nextSystem = compactedBody ? `${compactedBody}\n\n${protectedTail}` : protectedTail;
-        } else {
-          nextSystem = compactTextToTokenBudget(systemInstruction, allowedSys, tokenEstimator);
-        }
-      } else {
-        nextSystem = compactTextToTokenBudget(systemInstruction, allowedSys, tokenEstimator);
-      }
+      const compacted = compactSystemInstructionWithProtection(
+        systemInstruction,
+        allowedSys,
+        tokenEstimator
+      );
+      nextSystem = compacted.text;
+      compactedSections = compacted.compactedSections;
       sysTokens = tokenEstimator(nextSystem) + 8;
       systemCompacted = true;
+      if (
+        compactedSections.length > 0 &&
+        typeof console !== 'undefined' &&
+        typeof console.warn === 'function'
+      ) {
+        console.warn(
+          `[ContextBudget] 시스템 프롬프트 한도(${allowedSys} tok) 초과로 일부 구간 정리됨: ${compactedSections.join(', ')}`
+        );
+      }
     }
   }
 
@@ -1236,6 +1440,7 @@ export function fitMessagesToContextBudget(
     messages: kept,
     trimmedCount: Math.max(0, messages.length - kept.length),
     systemCompacted,
+    ...(compactedSections.length > 0 ? { compactedSections } : {}),
     estimatedInputTokens: sysTokens + used,
     inputBudget,
     effectiveContextSize,
