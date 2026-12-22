@@ -1340,19 +1340,3 @@ export interface KoraOnDevicePlugin {
   ): Promise<{ remove: () => Promise<void> }>;
 }
 
-
-import { getCoreAiAdapters } from './adapters';
-
-export const KoraOnDevice: KoraOnDevicePlugin = new Proxy({} as KoraOnDevicePlugin, {
-  get(_t, prop) {
-    const impl = getCoreAiAdapters().nativeBridge.KoraOnDevice;
-    const val = impl ? impl[prop] : undefined;
-    return typeof val === 'function' ? val.bind(impl) : val;
-  },
-});
-
-export function isNativeAndroidApp(): boolean { return getCoreAiAdapters().nativeBridge.isNativeAndroidApp(); }
-export function buildStartLlamaParams(...args: any[]): any { return (getCoreAiAdapters().nativeBridge.buildStartLlamaParams as any)(...args); }
-export function getLocalLlmAuthPort(): number { return getCoreAiAdapters().nativeBridge.getLocalLlmAuthPort(); }
-export function getLocalLlmAuthToken(): string { return getCoreAiAdapters().nativeBridge.getLocalLlmAuthToken(); }
-export function setLocalLlmAuthToken(token?: string, port?: number): void { getCoreAiAdapters().nativeBridge.setLocalLlmAuthToken(token, port); }
