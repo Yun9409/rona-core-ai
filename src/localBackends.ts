@@ -1,11 +1,12 @@
 import type { EngineSettings } from './types/studio';
-import {
+import { coreAiNativeBridge } from './adapters';
+const {
   getLocalLlmAuthPort,
   getLocalLlmAuthToken,
   isNativeAndroidApp,
   KoraOnDevice,
   setLocalLlmAuthToken,
-} from './nativeBridge';
+} = coreAiNativeBridge;
 import {
   buildNormalizedRemoteSamplingPayload,
   normalizeMinP,

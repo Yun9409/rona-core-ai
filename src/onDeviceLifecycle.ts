@@ -6,17 +6,20 @@ import type {
   MlKitGenAiFeatureId,
 } from './types/studio';
 import { DEFAULT_AUXILIARY_MODEL_ROUTING } from './data/defaults';
-import {
+import { coreAiNativeBridge } from './adapters';
+import type {
+  AiCoreAvailabilityStatus,
+  AiCoreStatusResult,
+  LoadLiteRtResult,
+  OnDeviceEngineStatus,
+  StartLlamaResult,
+} from './nativeBridge';
+const {
   buildStartLlamaParams,
   isNativeAndroidApp,
   KoraOnDevice,
   setLocalLlmAuthToken,
-  type AiCoreAvailabilityStatus,
-  type AiCoreStatusResult,
-  type LoadLiteRtResult,
-  type OnDeviceEngineStatus,
-  type StartLlamaResult,
-} from './nativeBridge';
+} = coreAiNativeBridge;
 import {
   getSelectedSdModelConfig,
   isExcludedImageModelPath,
@@ -961,24 +964,36 @@ export async function unloadAllLocalLlm(options?: {
   dispatchEngineMemoryTrim();
   if (!isNativeAndroidApp()) return;
   await withLocalEngineLock(async () => {
+    const excludeAiCore = Boolean(options?.excludeAiCore);
+    const excludeSd = Boolean(options?.excludeSd) || activeImageRequests > 0;
+    const preStatus = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
+    if (
+      preStatus &&
+      !preStatus.llamaRunning &&
+      !preStatus.liteRtLoaded &&
+      (excludeAiCore || !preStatus.aiCoreLoaded) &&
+      (excludeSd || !preStatus.sdRunning)
+    ) {
+      return;
+    }
     try {
       await KoraOnDevice.unloadAllLocalEngines({
-        excludeAiCore: Boolean(options?.excludeAiCore),
-        excludeSd: Boolean(options?.excludeSd) || activeImageRequests > 0,
+        excludeAiCore,
+        excludeSd,
       });
       return;
     } catch {
       // Fallback for older APKs before native reinstall
     }
     try {
-      const status = await KoraOnDevice.getEngineStatus({ light: true });
+      const status = preStatus || (await KoraOnDevice.getEngineStatus({ light: true }));
       if (status.llamaRunning) {
         await KoraOnDevice.stopLlamaServer().catch(() => {});
       }
       if (status.liteRtLoaded) {
         await KoraOnDevice.unloadLiteRtModel().catch(() => {});
       }
-      if (!options?.excludeAiCore && status.aiCoreLoaded) {
+      if (!excludeAiCore && status.aiCoreLoaded) {
         await KoraOnDevice.unloadAiCoreModel().catch(() => {});
       }
     } catch {
@@ -1251,17 +1266,22 @@ export async function ensureLocalLlmLoaded(
       }
     }
 
-    // Trim WebView buffers and unload any competing local engine first
+    // Trim WebView buffers and unload any competing local engine first (skip when already clean)
     lastLoadedSignature = '';
     setActiveLiteRtRuntimeInfo(null);
     setActiveLlamaRuntimeInfo(null);
-    dispatchEngineMemoryTrim();
-    onStatus?.('기존 로컬 엔진 메모리 해제 중...');
-    try {
-      await KoraOnDevice.unloadAllLocalEngines();
-    } catch {
-      if (status.llamaRunning) await KoraOnDevice.stopLlamaServer().catch(() => {});
-      if (status.liteRtLoaded) await KoraOnDevice.unloadLiteRtModel().catch(() => {});
+    const hasAnyLoadedEngine = Boolean(
+      status.llamaRunning || status.liteRtLoaded || status.sdRunning || status.aiCoreLoaded
+    );
+    if (hasAnyLoadedEngine) {
+      dispatchEngineMemoryTrim();
+      onStatus?.('기존 로컬 엔진 메모리 해제 중...');
+      try {
+        await KoraOnDevice.unloadAllLocalEngines();
+      } catch {
+        if (status.llamaRunning) await KoraOnDevice.stopLlamaServer().catch(() => {});
+        if (status.liteRtLoaded) await KoraOnDevice.unloadLiteRtModel().catch(() => {});
+      }
     }
 
     const mmprojName = desiredMmprojPath
@@ -2122,13 +2142,12 @@ export async function dedicateResourcesForLocalImageGeneration(options?: {
   }
   if (!isNativeAndroidApp()) return;
 
-  // Fast-path: when sd-server is already alive and no local LLM/LiteRT/AICore/MLKit is active,
-  // avoid 5 ML Kit cancel RPCs, WebView cache clears, GC, and sleep delays between consecutive images.
+  // Fast-path: when no local LLM/LiteRT/AICore/MLKit is active (regardless of whether sd-server is warm or cold),
+  // skip ML Kit cancel RPCs, WebView cache clears, GC, and unload sleeps immediately.
   if (activeLlmRequests === 0 && activeAuxRequests === 0 && activeMlKitRequests === 0) {
     const fastStatus = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
     if (
       fastStatus &&
-      fastStatus.sdRunning &&
       !fastStatus.llamaRunning &&
       !fastStatus.liteRtLoaded &&
       !fastStatus.aiCoreLoaded

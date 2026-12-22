@@ -1,3 +1,5 @@
+import type { KoraOnDevicePlugin } from './nativeBridge';
+
 export interface CoreAiAdapters {
   nativeBridge: {
     isNativeAndroidApp: () => boolean;
@@ -63,3 +65,21 @@ export function configureCoreAiAdapters(partial: {
 export function getCoreAiAdapters(): CoreAiAdapters {
   return currentAdapters;
 }
+
+/** Adapter-injected KoraOnDevice bridge accessor (avoids bundling a duplicate nativeBridge runtime). */
+export const coreAiNativeBridge = {
+  KoraOnDevice: new Proxy({} as KoraOnDevicePlugin, {
+    get(_target, prop) {
+      const impl = currentAdapters.nativeBridge.KoraOnDevice;
+      const value = impl?.[prop as keyof typeof impl];
+      return typeof value === 'function' ? value.bind(impl) : value;
+    },
+  }),
+  isNativeAndroidApp: (): boolean => currentAdapters.nativeBridge.isNativeAndroidApp(),
+  buildStartLlamaParams: (...args: any[]): any =>
+    (currentAdapters.nativeBridge.buildStartLlamaParams as any)(...args),
+  getLocalLlmAuthPort: (): number => currentAdapters.nativeBridge.getLocalLlmAuthPort(),
+  getLocalLlmAuthToken: (): string => currentAdapters.nativeBridge.getLocalLlmAuthToken(),
+  setLocalLlmAuthToken: (token?: string, port?: number): void =>
+    currentAdapters.nativeBridge.setLocalLlmAuthToken(token, port),
+};

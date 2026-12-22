@@ -7,17 +7,17 @@ import type {
   MlKitGenAiFeatureId,
   MlKitRewriteTone,
 } from './types/studio';
-import {
-  isNativeAndroidApp,
-  KoraOnDevice,
-  type MlKitAgentToolDefinition,
-  type MlKitCapabilitiesResult,
-  type MlKitDownloadEvent,
-  type MlKitFeatureCapabilityInfo,
-  type MlKitSpeechEvent,
-  type MlKitSpeechTranslationEvent,
-  type MlKitTtsEvent,
+import { coreAiNativeBridge } from './adapters';
+import type {
+  MlKitAgentToolDefinition,
+  MlKitCapabilitiesResult,
+  MlKitDownloadEvent,
+  MlKitFeatureCapabilityInfo,
+  MlKitSpeechEvent,
+  MlKitSpeechTranslationEvent,
+  MlKitTtsEvent,
 } from './nativeBridge';
+const { isNativeAndroidApp, KoraOnDevice } = coreAiNativeBridge;
 import { runWithMlKitCoordinator } from './onDeviceLifecycle';
 
 export interface MlKitCapabilitiesSnapshot {
