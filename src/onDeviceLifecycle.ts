@@ -1938,21 +1938,24 @@ export async function runWithMlKitCoordinator<T>(options: {
       throw abortErr;
     }
 
-    const status = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
-    const hasCompetingLocal = Boolean(status?.llamaRunning || status?.liteRtLoaded);
-    if (hasCompetingLocal) {
-      let shouldUnload = false;
-      if (!guard.autoRamGuard) {
-        shouldUnload = !guard.allowAiCoreCoexistWhenRamHigh;
-      } else {
-        const ram = await readAvailableRamSnapshot();
-        const highRam =
-          !ram.lowMemory && ram.freeRamGB !== null && ram.freeRamGB >= guard.ramThresholdGB;
-        shouldUnload = !(guard.allowAiCoreCoexistWhenRamHigh && highRam);
-      }
-      if (shouldUnload) {
-        options.onStatus?.('여유 RAM 확보를 위해 기존 로컬 엔진을 안전 해제 중…');
-        await unloadAllLocalLlm({ excludeAiCore: true }).catch(() => {});
+    const isLightweightTts = options.feature === 'text_to_speech';
+    if (!isLightweightTts) {
+      const status = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
+      const hasCompetingLocal = Boolean(status?.llamaRunning || status?.liteRtLoaded);
+      if (hasCompetingLocal) {
+        let shouldUnload = false;
+        if (!guard.autoRamGuard) {
+          shouldUnload = !guard.allowAiCoreCoexistWhenRamHigh;
+        } else {
+          const ram = await readAvailableRamSnapshot();
+          const highRam =
+            !ram.lowMemory && ram.freeRamGB !== null && ram.freeRamGB >= guard.ramThresholdGB;
+          shouldUnload = !(guard.allowAiCoreCoexistWhenRamHigh && highRam);
+        }
+        if (shouldUnload) {
+          options.onStatus?.('여유 RAM 확보를 위해 기존 로컬 엔진을 안전 해제 중…');
+          await unloadAllLocalLlm({ excludeAiCore: true }).catch(() => {});
+        }
       }
     }
 

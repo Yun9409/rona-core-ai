@@ -160,11 +160,29 @@ export async function refreshMlKitCapabilities(force = false): Promise<MlKitCapa
         supportsFunctionCalling: Boolean(res.supportsFunctionCalling),
         features: nextMap,
       };
-    } catch {
+    } catch (err) {
+      const errMsg = formatMlKitError(err);
+      const fallbackFeatures = { ...capabilitiesSnapshot.features };
+      for (const item of DEFAULT_FEATURE_META) {
+        if (!fallbackFeatures[item.id] || fallbackFeatures[item.id].reason === '상태 확인 전') {
+          fallbackFeatures[item.id] = {
+            ...(fallbackFeatures[item.id] || {
+              id: item.id,
+              group: item.group,
+              label: item.label,
+              status: 'unavailable' as const,
+              errorCode: 'BRIDGE_ERROR',
+              loaded: false,
+            }),
+            reason: errMsg || '네이티브 브릿지 상태 확인에 실패했습니다.',
+          };
+        }
+      }
       capabilitiesSnapshot = {
         ...capabilitiesSnapshot,
-        checked: true,
+        checked: false,
         loading: false,
+        features: fallbackFeatures,
       };
     } finally {
       refreshInFlight = null;
@@ -436,7 +454,7 @@ export function formatMlKitError(err: unknown): string {
     return `마이크 권한이 필요합니다. 앱 권한 설정에서 마이크를 허용해 주세요.${suffix ? ` (${suffix})` : ''}`;
   }
   if (code === 'SDK_UNAVAILABLE') {
-    return `현재 앱 빌드에서 호환 대기 중인 기능입니다.${suffix ? ` (${suffix})` : ''}`;
+    return `현재 앱 빌드에서 지원 대기 중인 기능입니다.${suffix ? ` (${suffix})` : ''}`;
   }
   if (code === 'UNSUPPORTED_LANGUAGE') {
     return `선택한 언어 미지원: ${suffix || '현재 선택한 언어는 해당 온디바이스 기능에서 지원되지 않습니다.'}`;
@@ -660,18 +678,36 @@ export async function speakWithMlKitTts(options: {
           }
         );
       }
-      await KoraOnDevice.synthesizeMlKitTts({
-        text: cleanText.slice(0, 4000),
-        locale:
-          options.locale || options.settings.mlKitGenAi?.preferredSpeechLocale || 'ko-KR',
-        voiceName:
-          options.voiceName || options.settings.mlKitGenAi?.preferredTtsVoice || undefined,
-        speechRate,
-        pitch,
-        requestId: reqId,
-      });
+      try {
+        await KoraOnDevice.synthesizeMlKitTts({
+          text: cleanText.slice(0, 4000),
+          locale:
+            options.locale || options.settings.mlKitGenAi?.preferredSpeechLocale || 'ko-KR',
+          voiceName:
+            options.voiceName || options.settings.mlKitGenAi?.preferredTtsVoice || undefined,
+          speechRate,
+          pitch,
+          requestId: reqId,
+        });
+      } catch (err) {
+        if (activeTtsRequestId === reqId) {
+          activeTtsRequestId = '';
+        }
+        if (activeTtsListenerHandle) {
+          await activeTtsListenerHandle.remove().catch(() => {});
+          activeTtsListenerHandle = null;
+        }
+        throw err;
+      }
     },
   }).catch((err) => {
+    if (activeTtsRequestId === reqId) {
+      activeTtsRequestId = '';
+    }
+    if (activeTtsListenerHandle) {
+      void activeTtsListenerHandle.remove().catch(() => {});
+      activeTtsListenerHandle = null;
+    }
     ttsState = { activeItemId: null, speaking: false };
     emitTtsState();
     throw err;
