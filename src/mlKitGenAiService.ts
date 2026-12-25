@@ -19,6 +19,12 @@ import type {
 } from './nativeBridge';
 const { isNativeAndroidApp, KoraOnDevice } = coreAiNativeBridge;
 import { runWithMlKitCoordinator } from './onDeviceLifecycle';
+import {
+  sanitizeMlKitSessionId,
+  sanitizeOptionalMlKitSessionId,
+} from './mlKitSessionUtils';
+
+export { sanitizeMlKitSessionId, sanitizeOptionalMlKitSessionId };
 
 export interface MlKitCapabilitiesSnapshot {
   checked: boolean;
@@ -37,16 +43,16 @@ const DEFAULT_FEATURE_META: Array<{
   group: 'generation' | 'audio' | 'vision_text';
   label: string;
 }> = [
-  { id: 'prompt', group: 'generation', label: 'Prompt (커스텀 생성)' },
-  { id: 'agent', group: 'generation', label: 'AgentRunner (에이전트 · 도구)' },
-  { id: 'speech_recognition', group: 'audio', label: 'Speech Recognition (음성 인식)' },
-  { id: 'speech_translation', group: 'audio', label: 'Speech Translation (실시간 음성 번역)' },
-  { id: 'text_to_speech', group: 'audio', label: 'Text to Speech (음성 합성)' },
-  { id: 'image_description', group: 'vision_text', label: 'Image Description (이미지 설명)' },
-  { id: 'summarization', group: 'vision_text', label: 'Summarization (대화 · 문서 요약)' },
-  { id: 'proofreading', group: 'vision_text', label: 'Proofreading (맞춤법 · 문장 교정)' },
-  { id: 'rewriting', group: 'vision_text', label: 'Rewriting (어조 · 스타일 변환)' },
-  { id: 'embedding', group: 'vision_text', label: 'Embedding API (시맨틱 벡터 검색)' },
+  { id: 'prompt', group: 'generation', label: '커스텀 생성' },
+  { id: 'agent', group: 'generation', label: '에이전트 · 도구' },
+  { id: 'speech_recognition', group: 'audio', label: '음성 인식' },
+  { id: 'speech_translation', group: 'audio', label: '실시간 음성 번역' },
+  { id: 'text_to_speech', group: 'audio', label: '음성 합성' },
+  { id: 'image_description', group: 'vision_text', label: '이미지 설명' },
+  { id: 'summarization', group: 'vision_text', label: '대화 · 문서 요약' },
+  { id: 'proofreading', group: 'vision_text', label: '맞춤법 · 문장 교정' },
+  { id: 'rewriting', group: 'vision_text', label: '어조 · 스타일 변환' },
+  { id: 'embedding', group: 'vision_text', label: '시맨틱 벡터 검색' },
 ];
 
 function buildInitialFeatureMap(): Record<MlKitGenAiFeatureId, MlKitFeatureCapabilityInfo> {
@@ -1246,64 +1252,6 @@ export function cosineSimilarity(a: number[], b: number[]): number {
   const denom = Math.sqrt(magA) * Math.sqrt(magB);
   if (denom <= 1e-12) return 0;
   return dot / denom;
-}
-
-// ==================== Session ID Sanitization ====================
-
-const MAX_MLKIT_SESSION_ID_LENGTH = 120;
-const DEFAULT_MLKIT_SESSION_ID = 'kora_sess_default';
-const SAFE_MLKIT_SESSION_ID_RE = /^[A-Za-z0-9_.-]+$/;
-
-function fnv1a32Hex(input: string): string {
-  const bytes = new TextEncoder().encode(input);
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < bytes.length; i++) {
-    hash ^= bytes[i];
-    hash = Math.imul(hash, 0x01000193);
-  }
-  return (hash >>> 0).toString(16).padStart(8, '0');
-}
-
-export function sanitizeOptionalMlKitSessionId(raw?: string | null): string | undefined {
-  if (typeof raw !== 'string') return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-
-  if (
-    trimmed.length <= MAX_MLKIT_SESSION_ID_LENGTH &&
-    trimmed !== '.' &&
-    trimmed !== '..' &&
-    SAFE_MLKIT_SESSION_ID_RE.test(trimmed)
-  ) {
-    return trimmed;
-  }
-
-  const hashHex = fnv1a32Hex(trimmed);
-  let cleaned = trimmed
-    .replace(/[^A-Za-z0-9_.-]+/g, '_')
-    .replace(/_{2,}/g, '_')
-    .replace(/^_+|_+$/g, '');
-
-  const maxBaseLen = MAX_MLKIT_SESSION_ID_LENGTH - 1 - hashHex.length;
-  if (cleaned.length > maxBaseLen) {
-    cleaned = cleaned.slice(0, maxBaseLen).replace(/_+$/g, '');
-  }
-
-  if (!cleaned || cleaned === '.' || cleaned === '..' || !/[A-Za-z0-9]/.test(cleaned)) {
-    return `kora_sess_${hashHex}`;
-  }
-  return `${cleaned}_${hashHex}`;
-}
-
-export function sanitizeMlKitSessionId(
-  raw?: string | null,
-  fallback = DEFAULT_MLKIT_SESSION_ID
-): string {
-  return (
-    sanitizeOptionalMlKitSessionId(raw) ??
-    sanitizeOptionalMlKitSessionId(fallback) ??
-    DEFAULT_MLKIT_SESSION_ID
-  );
 }
 
 // ==================== AgentRunner + Tool Loop ====================

@@ -1,6 +1,5 @@
 export interface PluginListenerHandle { remove: () => Promise<void>; }
 import type {
-  EngineSettings,
   MlKitFeatureAvailabilityStatus,
   MlKitGenAiFeatureId,
   MlKitRewriteTone,

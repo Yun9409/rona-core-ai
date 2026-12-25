@@ -23,7 +23,62 @@ import {
   registerActiveLocalLlmController,
   unregisterActiveLocalLlmController,
 } from './onDeviceLifecycle';
-import { sanitizeOptionalMlKitSessionId } from './mlKitGenAiService';
+import { sanitizeOptionalMlKitSessionId } from './mlKitSessionUtils';
+
+interface HttpStatusError extends Error {
+  status?: number;
+}
+
+function describeHttpStatusKo(status: number): string {
+  switch (status) {
+    case 400:
+      return '요청 형식 오류';
+    case 401:
+      return '인증 실패';
+    case 403:
+      return '접근 권한 없음';
+    case 404:
+      return '엔드포인트 없음';
+    case 408:
+      return '연결 시간 초과';
+    case 413:
+      return '요청 크기 초과';
+    case 422:
+      return '요청 파라미터 오류';
+    case 429:
+      return '요청 한도 초과';
+    case 500:
+      return '서버 내부 오류';
+    case 502:
+      return '게이트웨이 응답 오류';
+    case 503:
+      return '서버 일시 불가';
+    case 504:
+      return '서버 응답 시간 초과';
+    default:
+      return status >= 500 ? '서버 응답 오류' : '요청 처리 실패';
+  }
+}
+
+function createHttpStatusError(
+  status: number,
+  message: string,
+  context = 'http'
+): HttpStatusError {
+  console.warn(`[rona-core-ai] ${context} failed with status ${status}`);
+  const err: HttpStatusError = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function compactHttpErrorDetail(raw: string, maxLen: number): string {
+  const cleaned = raw.trim().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+  if (/^\s*<(?:!doctype|html)\b/i.test(cleaned)) {
+    return '서버가 올바른 응답 대신 웹 페이지를 반환했습니다.';
+  }
+  return cleaned.slice(0, maxLen);
+}
 
 export type AiCoreErrorCode =
   | 'BACKGROUND_USE_BLOCKED'
@@ -102,23 +157,6 @@ export function clearRuntimeHttpCache(): void {
   httpPreferredOrigins.clear();
   httpsPreferredOrigins.clear();
 }
-
-const STRICT_HTTPS_HOSTS = [
-  'openrouter.ai',
-  'api.openai.com',
-  'generativelanguage.googleapis.com',
-  'image.novelai.net',
-  'api.novelai.net',
-  'api.anthropic.com',
-  'api.x.ai',
-  'api.together.xyz',
-  'api.deepseek.com',
-  'api.groq.com',
-  'huggingface.co',
-  'civitai.com',
-  'github.com',
-  'api.github.com',
-];
 
 function looksLikePrivateOrPlainHttpTarget(hostAndPath: string): boolean {
   const hostPort = hostAndPath.split('/')[0].trim().toLowerCase();
@@ -630,7 +668,6 @@ async function resolveLoopbackToken(endpointUrl: string, token?: string): Promis
       if (cached) return cached;
     }
     try {
-      const parsedEndpoint = new URL(endpointUrl);
       const st = await KoraOnDevice.getEngineStatus();
       let llmPort: number | undefined;
       if (st?.llamaBaseUrl) {
@@ -718,7 +755,13 @@ export async function testLocalLlmConnection(
       const res = await safeFetch(modelsUrl, { method: 'GET', headers }, 15000);
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`);
+        const detail = compactHttpErrorDetail(errText, 120);
+        const reason = describeHttpStatusKo(res.status);
+        throw createHttpStatusError(
+          res.status,
+          detail ? `${reason}: ${detail}` : reason,
+          'models-direct'
+        );
       }
       const data = (await res.json()) as {
         data?: Array<{ id?: string; name?: string }>;
@@ -751,10 +794,22 @@ export async function testLocalLlmConnection(
       try {
         data = rawText ? (JSON.parse(rawText) as typeof data) : {};
       } catch {
-        if (!res.ok) throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 140)}`);
+        if (!res.ok) {
+          const detail = compactHttpErrorDetail(rawText, 140);
+          const reason = describeHttpStatusKo(res.status);
+          throw createHttpStatusError(
+            res.status,
+            detail ? `${reason}: ${detail}` : reason,
+            'models-proxy-parse'
+          );
+        }
       }
       if (!res.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
+        throw createHttpStatusError(
+          res.status,
+          data.error || describeHttpStatusKo(res.status),
+          'models-proxy'
+        );
       }
       models = data.models || [];
     }
@@ -783,11 +838,12 @@ export async function testLocalLlmConnection(
             10000
           );
           if (authRes.status === 401 || authRes.status === 403) {
+            console.warn(`[rona-core-ai] openrouter-auth failed with status ${authRes.status}`);
             return {
               ok: false,
               latencyMs: Math.round(performance.now() - start),
               message:
-                'OpenRouter API 키 인증 실패 (HTTP 401). 키가 올바른지(sk-or-v1-...) 또는 만료되지 않았는지 확인해 주세요.',
+                'OpenRouter API 키 인증에 실패했습니다. 키가 올바른지(sk-or-v1-...) 또는 만료되지 않았는지 확인해 주세요.',
               models,
             };
           }
@@ -2406,12 +2462,21 @@ async function sendLocalLlmChatImpl(
         if (!res.ok) {
           isHttpErrorStatus = true;
           const errText = await res.text().catch(() => '');
+          const detail = compactHttpErrorDetail(errText, 140);
           if (res.status === 401) {
-            throw new Error(
-              `API 인증 실패 (HTTP 401) — [설정]에서 API 키가 정상 저장되었는지 확인해 주세요. (${errText.slice(0, 140)})`
+            throw createHttpStatusError(
+              res.status,
+              `API 인증 실패 — [설정]에서 API 키가 정상 저장되었는지 확인해 주세요.${detail ? ` (${detail})` : ''}`,
+              'llm-stream'
             );
           }
-          throw new Error(`HTTP ${res.status}: ${errText.slice(0, 220)}`);
+          const longDetail = compactHttpErrorDetail(errText, 220);
+          const reason = describeHttpStatusKo(res.status);
+          throw createHttpStatusError(
+            res.status,
+            longDetail ? `${reason}: ${longDetail}` : reason,
+            'llm-stream'
+          );
         }
 
         const ctype = (res.headers.get('content-type') || '').toLowerCase();
@@ -2751,12 +2816,21 @@ async function sendLocalLlmChatImpl(
     }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      const detail = compactHttpErrorDetail(errText, 140);
       if (res.status === 401) {
-        throw new Error(
-          `API 인증 실패 (HTTP 401) — [설정]에서 API 키가 정상 저장되었는지 확인해 주세요. (${errText.slice(0, 140)})`
+        throw createHttpStatusError(
+          res.status,
+          `API 인증 실패 — [설정]에서 API 키가 정상 저장되었는지 확인해 주세요.${detail ? ` (${detail})` : ''}`,
+          'llm-direct'
         );
       }
-      throw new Error(`HTTP ${res.status}: ${errText.slice(0, 220)}`);
+      const longDetail = compactHttpErrorDetail(errText, 220);
+      const reason = describeHttpStatusKo(res.status);
+      throw createHttpStatusError(
+        res.status,
+        longDetail ? `${reason}: ${longDetail}` : reason,
+        'llm-direct'
+      );
     }
     const data = (await res.json()) as {
       model?: string;
@@ -2824,7 +2898,11 @@ async function sendLocalLlmChatImpl(
     ));
   }
   if (!res.ok) {
-    throw new Error(data.error || `원격 LLM API 오류 (HTTP ${res.status})`);
+    throw createHttpStatusError(
+      res.status,
+      data.error || `원격 LLM API 오류 (${describeHttpStatusKo(res.status)})`,
+      'llm-proxy'
+    );
   }
   const parsedProxy = extractThinkingAndContent(data.text ?? '', data.reasoning ?? '');
   const finalProxyText =
@@ -3071,16 +3149,23 @@ async function sendVisionLlmPromptImpl(
     );
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
+      const detail = compactHttpErrorDetail(errText, 140);
+      const reason = describeHttpStatusKo(res.status);
       if (
         settings.activeLlmRuntime === 'llama_native' &&
         /mmproj|image|multimodal|not supported|clip/i.test(errText)
       ) {
-        throw new Error(
-          `로컬 비전 처리 실패 (HTTP ${res.status}): 사용 중인 GGUF 모델과 짝이 맞는 mmproj(.gguf) 파일이 선택되었는지 확인해 주세요. (${errText.slice(0, 140)})`
+        throw createHttpStatusError(
+          res.status,
+          `로컬 비전 처리 실패 (${reason}): 사용 중인 GGUF 모델과 짝이 맞는 mmproj(.gguf) 파일이 선택되었는지 확인해 주세요.${detail ? ` (${detail})` : ''}`,
+          'vision-local'
         );
       }
-      throw new Error(
-        `비전 모델 응답 오류 (HTTP ${res.status}): ${errText.slice(0, 180)}`
+      const longDetail = compactHttpErrorDetail(errText, 180);
+      throw createHttpStatusError(
+        res.status,
+        `비전 모델 응답 오류 (${reason})${longDetail ? `: ${longDetail}` : ''}`,
+        'vision-direct'
       );
     }
     const data = (await res.json()) as {
@@ -3123,7 +3208,11 @@ async function sendVisionLlmPromptImpl(
     data = { error: rawText.slice(0, 220) };
   }
   if (!res.ok) {
-    throw new Error(data.error || `비전 모델 API 오류 (HTTP ${res.status})`);
+    throw createHttpStatusError(
+      res.status,
+      data.error || `비전 모델 API 오류 (${describeHttpStatusKo(res.status)})`,
+      'vision-proxy'
+    );
   }
   return {
     text: stripThinkingIfDisabled(data.text ?? '', false),

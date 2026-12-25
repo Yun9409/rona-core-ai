@@ -4,6 +4,7 @@ import {
   cancelLocalLlmIdleUnload,
   configureCoreAiAdapters,
   ensureLocalLlmLoaded,
+  getMlKitCapabilitiesSnapshot,
   isLocalOrLanUrl,
   preloadLocalLlm,
   runWithImageBackendLifecycle,
@@ -384,6 +385,41 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
       assert.equal(body.reasoning_budget_tokens, 0);
       assert.deepEqual(body.chat_template_kwargs, { enable_thinking: false });
       assert.equal('reasoning_budget' in body, false, 'legacy reasoning_budget key must not be sent');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('uses Korean-only feature labels and omits raw HTTP status codes from user errors', async () => {
+    const snap = getMlKitCapabilitiesSnapshot();
+    for (const feat of Object.values(snap.features)) {
+      assert.doesNotMatch(feat.label, /\([^)]*[가-힣][^)]*\)/);
+    }
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      new Response('invalid key', { status: 401, headers: { 'Content-Type': 'text/plain' } });
+
+    try {
+      await assert.rejects(
+        () =>
+          sendLocalLlmChat(
+            makeSettings({
+              activeLlmRuntime: 'api',
+              llmBaseUrl: 'https://my-laptop.tail1234.ts.net:48720/v1',
+              llmModelName: 'test-model',
+              streamEnabled: false,
+            }),
+            'sys',
+            [{ role: 'user', content: 'hi' }]
+          ),
+        (err) => {
+          assert.equal(err.status, 401);
+          assert.doesNotMatch(err.message, /HTTP\s*\d{3}/i);
+          assert.match(err.message, /인증 실패/);
+          return true;
+        }
+      );
     } finally {
       globalThis.fetch = origFetch;
     }

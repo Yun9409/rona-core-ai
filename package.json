@@ -1,6 +1,6 @@
 {
   "name": "@rona/core-ai",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "Pure TypeScript AI backend routing, on-device lifecycle coordinator, and ML Kit GenAI service for RONA-AI",
   "type": "module",
   "main": "./dist/index.js",
