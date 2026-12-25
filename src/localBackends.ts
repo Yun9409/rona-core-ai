@@ -20,6 +20,7 @@ import {
   getActiveLlamaRuntimeInfo,
   getActiveLiteRtRuntimeInfo,
   getEffectiveContextSizeForRuntime,
+  isRemoteCloudApiSettings,
   registerActiveLocalLlmController,
   unregisterActiveLocalLlmController,
 } from './onDeviceLifecycle';
@@ -1333,13 +1334,19 @@ export function fitMessagesToContextBudget(
     | 'contextOverflowStrategy'
     | 'contextKeepFirstMessage'
   > &
-    Partial<Pick<EngineSettings, 'activeLlmRuntime' | 'liteRtContextSize'>>,
+    Partial<Pick<EngineSettings, 'activeLlmRuntime' | 'liteRtContextSize' | 'llmBaseUrl'>>,
   options?: { budgetScale?: number }
 ): ContextBudgetFitResult {
+  const activeRuntime = settings.activeLlmRuntime || 'api';
+  const isRemoteCloudApi = isRemoteCloudApiSettings({
+    activeLlmRuntime: activeRuntime,
+    llmBaseUrl: settings.llmBaseUrl,
+  });
   const effectiveContextSize = getEffectiveContextSizeForRuntime({
-    activeLlmRuntime: settings.activeLlmRuntime || 'api',
+    activeLlmRuntime: activeRuntime,
     contextSize: settings.contextSize,
     liteRtContextSize: settings.liteRtContextSize,
+    llmBaseUrl: settings.llmBaseUrl,
   });
   const isLiteRtRuntime = settings.activeLlmRuntime === 'litert_native';
   const isAiCoreRuntime = settings.activeLlmRuntime === 'aicore';
@@ -1412,7 +1419,11 @@ export function fitMessagesToContextBudget(
         : 0.8;
   const maxSysCap = Math.max(256, Math.floor(inputBudget * maxSysFraction));
 
-  if (sysTokens + Math.min(lastMsgTok, Math.floor(inputBudget * 0.35)) > inputBudget || (strategy === 'compact_system' && sysTokens > maxSysCap)) {
+  if (
+    !isRemoteCloudApi &&
+    (sysTokens + Math.min(lastMsgTok, Math.floor(inputBudget * 0.35)) > inputBudget ||
+      (strategy === 'compact_system' && sysTokens > maxSysCap))
+  ) {
     const reservedForDialog = Math.min(
       lastMsgTok + 96,
       Math.floor(inputBudget * (strategy === 'compact_system' ? 0.45 : 0.35))

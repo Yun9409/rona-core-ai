@@ -7,6 +7,7 @@ import {
   getMlKitCapabilitiesSnapshot,
   isLocalOrLanUrl,
   preloadLocalLlm,
+  resolveAuxiliaryRouteSettings,
   runWithImageBackendLifecycle,
   runWithLocalLlmLifecycle,
   sendLocalLlmChat,
@@ -105,7 +106,10 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
   let nativeAndroid = true;
   let llamaRunning = false;
   let llamaLoadedPath = '';
+  let getEngineStatusCalls = 0;
   let startLlamaCalls = 0;
+  let loadLiteRtCalls = 0;
+  let checkAiCoreCalls = 0;
   let unloadAllCalls = 0;
   let startDelayMs = 0;
   let scheduledDelays = [];
@@ -119,7 +123,10 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
     nativeAndroid = true;
     llamaRunning = false;
     llamaLoadedPath = '';
+    getEngineStatusCalls = 0;
     startLlamaCalls = 0;
+    loadLiteRtCalls = 0;
+    checkAiCoreCalls = 0;
     unloadAllCalls = 0;
     startDelayMs = 0;
     scheduledDelays = [];
@@ -158,6 +165,7 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
         setLocalLlmAuthToken: () => {},
         KoraOnDevice: {
           async getEngineStatus() {
+            getEngineStatusCalls += 1;
             return {
               llamaRunning,
               llamaLoadedPath,
@@ -195,6 +203,14 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
             llamaRunning = false;
             llamaLoadedPath = '';
           },
+          async loadLiteRtModel() {
+            loadLiteRtCalls += 1;
+            return { modelPath: '', modelName: '', backend: 'gpu', maxTokens: 4096 };
+          },
+          async checkAiCoreStatus() {
+            checkAiCoreCalls += 1;
+            return { status: 'available', loaded: false, modelName: 'Gemini Nano' };
+          },
           async unloadLiteRtModel() {},
           async cancelLiteRtChat() {},
           async cancelAiCoreGeneration() {},
@@ -212,6 +228,9 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
     });
 
     await unloadAllLocalLlm();
+    getEngineStatusCalls = 0;
+    loadLiteRtCalls = 0;
+    checkAiCoreCalls = 0;
     unloadAllCalls = 0;
     scheduledDelays = [];
     pendingTimers.clear();
@@ -423,5 +442,48 @@ describe('rona-core-ai v1.0.5 preload, MTP signature, and local backend protocol
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  it('api runtime bypasses all native on-device engine calls and keeps aux routes on main when no local file is bound', async () => {
+    const models = [makeGgufModel()];
+    const openRouterSettings = makeSettings({
+      activeLlmRuntime: 'api',
+      llmBaseUrl: 'https://openrouter.ai/api/v1',
+      llmModelName: 'google/gemini-4-neon',
+      auxiliaryModelRouting: {
+        ltm: { engine: 'aicore' },
+        scenePrompt: { engine: 'local_model', localModelId: 'missing-model-id' },
+        utility: { engine: 'local_model', localModelId: '' },
+        autoRamGuard: true,
+        ramThresholdGB: 3.5,
+        auxIdleUnloadSec: 15,
+        allowAiCoreCoexistWhenRamHigh: true,
+      },
+    });
+
+    await ensureLocalLlmLoaded(openRouterSettings, models);
+    assert.equal(await preloadLocalLlm(openRouterSettings, models), false);
+    const taskResult = await runWithLocalLlmLifecycle(openRouterSettings, models, async () => 'remote-ok');
+    assert.equal(taskResult, 'remote-ok');
+    assert.equal(getEngineStatusCalls, 0);
+    assert.equal(startLlamaCalls, 0);
+    assert.equal(loadLiteRtCalls, 0);
+    assert.equal(checkAiCoreCalls, 0);
+    assert.equal(unloadAllCalls, 0);
+
+    const ltmRoute = resolveAuxiliaryRouteSettings(openRouterSettings, models, 'ltm');
+    assert.equal(ltmRoute.routeKind, 'main');
+    assert.equal(ltmRoute.usedAuxModel, false);
+    assert.equal(ltmRoute.effectiveSettings.activeLlmRuntime, 'api');
+
+    const sceneRoute = resolveAuxiliaryRouteSettings(openRouterSettings, models, 'scene_prompt');
+    assert.equal(sceneRoute.routeKind, 'main');
+    assert.equal(sceneRoute.usedAuxModel, false);
+    assert.equal(sceneRoute.effectiveSettings.activeLlmRuntime, 'api');
+
+    const utilRoute = resolveAuxiliaryRouteSettings(openRouterSettings, models, 'utility');
+    assert.equal(utilRoute.routeKind, 'main');
+    assert.equal(utilRoute.usedAuxModel, false);
+    assert.equal(utilRoute.effectiveSettings.activeLlmRuntime, 'api');
   });
 });

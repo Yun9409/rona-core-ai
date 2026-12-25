@@ -511,8 +511,57 @@ export async function refreshAiCoreStatus(): Promise<AiCoreStatusResult | null> 
   }
 }
 
+export const REMOTE_CLOUD_API_DEFAULT_CONTEXT_SIZE = 131072;
+
+export function isRemoteCloudApiEndpoint(rawUrl?: string): boolean {
+  const cleaned = (rawUrl || '').trim().replace(/\s+/g, '').replace(/\/+$/, '');
+  if (!cleaned) return false;
+  const deduped = cleaned.replace(/^(https?:\/\/)+(https?:\/\/)/i, '$2');
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(deduped)
+    ? deduped
+    : `https://${deduped}`;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const h = parsed.hostname.toLowerCase();
+    if (
+      !h ||
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h === '::1' ||
+      h === '[::1]' ||
+      h === '0.0.0.0' ||
+      h.endsWith('.local') ||
+      h.endsWith('.lan') ||
+      h.endsWith('.home') ||
+      h.endsWith('.home.arpa') ||
+      h.endsWith('.internal') ||
+      h.endsWith('.ts.net') ||
+      /^127\./.test(h) ||
+      /^192\.168\./.test(h) ||
+      /^10\./.test(h) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
+      /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isRemoteCloudApiSettings(
+  settings: Partial<Pick<EngineSettings, 'activeLlmRuntime' | 'llmBaseUrl'>>
+): boolean {
+  return settings.activeLlmRuntime === 'api' && isRemoteCloudApiEndpoint(settings.llmBaseUrl);
+}
+
 export function getEffectiveContextSizeForRuntime(
-  settings: Pick<EngineSettings, 'activeLlmRuntime' | 'contextSize' | 'liteRtContextSize'>
+  settings: Pick<EngineSettings, 'activeLlmRuntime' | 'contextSize' | 'liteRtContextSize'> &
+    Partial<Pick<EngineSettings, 'llmBaseUrl'>>
 ): number {
   if (settings.activeLlmRuntime === 'aicore') {
     if (
@@ -534,6 +583,12 @@ export function getEffectiveContextSizeForRuntime(
     if (activeLlamaRuntimeInfo && activeLlamaRuntimeInfo.effectiveContextSize > 0) {
       return activeLlamaRuntimeInfo.effectiveContextSize;
     }
+  }
+  if (isRemoteCloudApiSettings(settings)) {
+    return Math.max(
+      REMOTE_CLOUD_API_DEFAULT_CONTEXT_SIZE,
+      Math.round(settings.contextSize || REMOTE_CLOUD_API_DEFAULT_CONTEXT_SIZE)
+    );
   }
   return Math.max(1024, Math.round(settings.contextSize || 8192));
 }
@@ -1134,6 +1189,7 @@ export async function ensureLocalLlmLoaded(
     isAuxiliary?: boolean;
   }
 ): Promise<void> {
+  if (settings.activeLlmRuntime === 'api') return;
   if (!isNativeAndroidApp()) return;
   if (
     settings.activeLlmRuntime !== 'llama_native' &&
@@ -1369,6 +1425,7 @@ export async function preloadLocalLlm(
   models: LocalModel[],
   options?: { onStatus?: (msg: string) => void }
 ): Promise<boolean> {
+  if (settings.activeLlmRuntime === 'api') return false;
   if (!isNativeAndroidApp()) return false;
   if (
     settings.activeLlmRuntime !== 'llama_native' &&
@@ -1492,6 +1549,10 @@ export async function runWithLocalLlmLifecycle<T>(
     activityLabel?: string;
   }
 ): Promise<T> {
+  if (settings.activeLlmRuntime === 'api') {
+    return await task();
+  }
+
   const isLocal =
     isNativeAndroidApp() &&
     (settings.activeLlmRuntime === 'llama_native' ||
@@ -1571,6 +1632,7 @@ export function resolveAuxiliaryRouteSettings(
         : routing.utility;
 
   const mainLabel = getMainModelExecutionLabel(baseSettings, models);
+  const mainIsRemoteCloudApi = isRemoteCloudApiSettings(baseSettings);
 
   if (!slot || slot.engine === 'main') {
     return {
@@ -1582,7 +1644,7 @@ export function resolveAuxiliaryRouteSettings(
   }
 
   if (slot.engine === 'aicore') {
-    if (!isNativeAndroidApp()) {
+    if (!isNativeAndroidApp() || mainIsRemoteCloudApi) {
       return {
         routeKind: 'main',
         effectiveSettings: baseSettings,
@@ -1622,14 +1684,17 @@ export function resolveAuxiliaryRouteSettings(
   }
 
   if (slot.engine === 'local_model') {
+    const explicitLocalModelId = (slot.localModelId || '').trim();
     const localLlms = models.filter(
       (m) =>
         m.category === 'llm' &&
-        Boolean(m.filePath) &&
+        Boolean(m.filePath?.trim()) &&
         !isExcludedImageModelPath(m.filePath) &&
         !isMmprojModelFile(m.fileName)
     );
-    const target = localLlms.find((m) => m.id === slot.localModelId);
+    const target = explicitLocalModelId
+      ? localLlms.find((m) => m.id === explicitLocalModelId)
+      : undefined;
     if (!target || !isNativeAndroidApp()) {
       return {
         routeKind: 'main',

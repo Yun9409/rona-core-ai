@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { fitMessagesToContextBudget } from '../dist/index.js';
+import {
+  fitMessagesToContextBudget,
+  getEffectiveContextSizeForRuntime,
+} from '../dist/index.js';
 
 describe('localBackends smart_trim 시스템 프롬프트 보호', () => {
   it('컨텍스트 초과로 smart_trim이 발동해도 [핵심 고정 설정 · 로어북]과 [예시 대화]가 중간 생략으로 잘리지 않고 보존된다', () => {
@@ -78,6 +81,74 @@ describe('localBackends smart_trim 시스템 프롬프트 보호', () => {
     assert.ok(
       !res.compactedSections.some((s) => s.includes('핵심 고정 설정')),
       'always-on 로어북은 압축·생략 대상이 아니어야 함'
+    );
+  });
+
+  it('OpenRouter 원격 API는 기본 contextSize 8192에서도 20,000자 시스템 프롬프트를 중간 생략 없이 보존한다', () => {
+    const markerStart = 'OPENROUTER_SYSTEM_START_MARKER';
+    const markerMid = 'OPENROUTER_SYSTEM_MIDDLE_MARKER_GEMINI_4_NEON';
+    const markerEnd = 'OPENROUTER_SYSTEM_END_MARKER';
+    const filler = '세부 세계관 및 캐릭터 행동 지침 문단입니다. '.repeat(450);
+    const systemInstruction = `${markerStart}\n\n${filler}\n\n${markerMid}\n\n${filler}\n\n${markerEnd}`;
+    assert.ok(systemInstruction.length >= 20000, '테스트 시스템 프롬프트는 20,000자 이상이어야 함');
+
+    const openRouterSettings = {
+      activeLlmRuntime: 'api',
+      llmBaseUrl: 'https://openrouter.ai/api/v1',
+      llmModelName: 'google/gemini-4-neon',
+      contextSize: 8192,
+      contextReserveTokens: 1024,
+      contextOverflowStrategy: 'smart_trim',
+      contextKeepFirstMessage: true,
+    };
+
+    assert.equal(getEffectiveContextSizeForRuntime(openRouterSettings), 131072);
+    assert.equal(
+      getEffectiveContextSizeForRuntime({ ...openRouterSettings, contextSize: 262144 }),
+      262144
+    );
+    assert.equal(
+      getEffectiveContextSizeForRuntime({
+        ...openRouterSettings,
+        llmBaseUrl: 'http://192.168.0.10:48720/v1',
+      }),
+      8192
+    );
+    assert.equal(
+      getEffectiveContextSizeForRuntime({
+        ...openRouterSettings,
+        llmBaseUrl: 'https://my-pc.tail1234.ts.net:48720/v1',
+      }),
+      8192
+    );
+
+    const messages = [
+      { role: 'assistant', content: '도서관 열람실에 오신 것을 환영합니다.' },
+      { role: 'user', content: '방금 전 세계관 설정과 중간 마커를 확인해 줘.' },
+    ];
+
+    const res = fitMessagesToContextBudget(systemInstruction, messages, openRouterSettings);
+    assert.equal(res.effectiveContextSize, 131072);
+    assert.equal(res.systemCompacted, false);
+    assert.equal(res.trimmedCount, 0);
+    assert.equal(res.systemInstruction, systemInstruction);
+    assert.ok(!res.systemInstruction.includes('[...컨텍스트 한도 초과로 중간 요약 생략...]'));
+    assert.ok(res.systemInstruction.includes(markerStart));
+    assert.ok(res.systemInstruction.includes(markerMid));
+    assert.ok(res.systemInstruction.includes(markerEnd));
+
+    const compactStrategyRes = fitMessagesToContextBudget(
+      systemInstruction,
+      [
+        { role: 'user', content: '긴 이전 턴 '.repeat(45000) },
+        { role: 'user', content: '최신 질문입니다.' },
+      ],
+      { ...openRouterSettings, contextOverflowStrategy: 'compact_system' }
+    );
+    assert.equal(compactStrategyRes.systemCompacted, false);
+    assert.equal(compactStrategyRes.systemInstruction, systemInstruction);
+    assert.ok(
+      !compactStrategyRes.systemInstruction.includes('[...컨텍스트 한도 초과로 중간 요약 생략...]')
     );
   });
 });
