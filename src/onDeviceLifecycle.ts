@@ -68,6 +68,8 @@ let idleUnloadTimer: number | null = null;
 let auxIdleUnloadTimer: number | null = null;
 let lastIdleUnloadSec = 60;
 let lastLoadedSignature = '';
+let preloadInFlightPromise: Promise<boolean> | null = null;
+let preloadInFlightSignature = '';
 let mainModelSwappedOutForAux = false;
 let activeAuxRuntimeKind: 'aicore' | 'llama' | 'litert' | 'api' | null = null;
 let activeAuxMainRuntimeKind: ActiveLlmRuntime | null = null;
@@ -634,7 +636,7 @@ export function abortBackgroundLlm(): number {
     backgroundAuxControllers.delete(ctrl);
   }
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
   if (isNativeAndroidApp() && (aborted > 0 || activeAuxRequests > 0)) {
@@ -802,9 +804,19 @@ export function resolveMmprojPathForModel(
   return best.filePath;
 }
 
+function setLifecycleTimer(fn: () => void, ms: number): number {
+  const host = typeof window !== 'undefined' ? window : globalThis;
+  return host.setTimeout(fn, ms) as unknown as number;
+}
+
+function clearLifecycleTimer(id: number): void {
+  const host = typeof window !== 'undefined' ? window : globalThis;
+  host.clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+}
+
 export function cancelLocalLlmIdleUnload(): void {
   if (idleUnloadTimer !== null) {
-    window.clearTimeout(idleUnloadTimer);
+    clearLifecycleTimer(idleUnloadTimer);
     idleUnloadTimer = null;
   }
 }
@@ -883,9 +895,42 @@ function buildLocalLlmLoadSignature(
     llamaThreadsBatch:
       typeof settings.llamaThreadsBatch === 'number' ? settings.llamaThreadsBatch : 0,
     llamaSpecNgramEnabled: Boolean(settings.llamaSpecNgramEnabled),
+    llamaSpecMtpEnabled: Boolean(settings.llamaSpecMtpEnabled),
+    llamaSpecMtpModelPath: (settings.llamaSpecMtpModelPath || '').trim(),
+    llamaSpecMtpDraftMax: settings.llamaSpecMtpDraftMax ?? 2,
     llamaDraftModelPath: (settings.llamaDraftModelPath || '').trim(),
     llamaExtraArgs: (settings.llamaExtraArgs || '').trim(),
   });
+}
+
+function resolveTargetLocalLlm(
+  settings: EngineSettings,
+  models: LocalModel[]
+): LocalModel | undefined {
+  const localLlms = models.filter(
+    (m) =>
+      m.category === 'llm' &&
+      Boolean(m.filePath) &&
+      !isExcludedImageModelPath(m.filePath) &&
+      !isMmprojModelFile(m.fileName) &&
+      ((m.format || '').toUpperCase() === 'GGUF' ||
+        (m.format || '').toUpperCase() === 'LITERT' ||
+        /\.(gguf|litertlm|task)$/i.test(m.fileName))
+  );
+
+  const runtimeIsLiteRt = settings.activeLlmRuntime === 'litert_native';
+  const matchesRuntime = (m: LocalModel) => {
+    const isL =
+      (m.format || '').toUpperCase() === 'LITERT' ||
+      /\.(litertlm|task)$/i.test(m.fileName);
+    return runtimeIsLiteRt ? isL : !isL;
+  };
+
+  return (
+    localLlms.find((m) => m.id === settings.activeLocalModelId) ||
+    localLlms.find(matchesRuntime) ||
+    localLlms[0]
+  );
 }
 
 /**
@@ -900,14 +945,14 @@ export function scheduleLocalLlmIdleUnload(idleUnloadSec: number): void {
   ensureVisibilityUnloadHook();
 
   if (idleUnloadTimer !== null) {
-    window.clearTimeout(idleUnloadTimer);
+    clearLifecycleTimer(idleUnloadTimer);
     idleUnloadTimer = null;
   }
   if (idleUnloadSec < 0 || activeLlmRequests > 0) {
     return;
   }
   const delayMs = idleUnloadSec === 0 ? 1500 : Math.max(2000, Math.round(idleUnloadSec * 1000));
-  idleUnloadTimer = window.setTimeout(() => {
+  idleUnloadTimer = setLifecycleTimer(() => {
     idleUnloadTimer = null;
     if (activeLlmRequests === 0) {
       void unloadAllLocalLlm({ excludeSd: true });
@@ -949,7 +994,7 @@ export async function unloadAllLocalLlm(options?: {
 }): Promise<void> {
   cancelLocalLlmIdleUnload();
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
   lastLoadedSignature = '';
@@ -1176,29 +1221,7 @@ export async function ensureLocalLlmLoaded(
       onStatus?.('메인 모델 복귀 중…');
       mainModelSwappedOutForAux = false;
     }
-    const localLlms = models.filter(
-      (m) =>
-        m.category === 'llm' &&
-        Boolean(m.filePath) &&
-        !isExcludedImageModelPath(m.filePath) &&
-        !isMmprojModelFile(m.fileName) &&
-        ((m.format || '').toUpperCase() === 'GGUF' ||
-          (m.format || '').toUpperCase() === 'LITERT' ||
-          /\.(gguf|litertlm|task)$/i.test(m.fileName))
-    );
-
-    const runtimeIsLiteRt = settings.activeLlmRuntime === 'litert_native';
-    const matchesRuntime = (m: LocalModel) => {
-      const isL =
-        (m.format || '').toUpperCase() === 'LITERT' ||
-        /\.(litertlm|task)$/i.test(m.fileName);
-      return runtimeIsLiteRt ? isL : !isL;
-    };
-
-    const target =
-      localLlms.find((m) => m.id === settings.activeLocalModelId) ||
-      localLlms.find(matchesRuntime) ||
-      localLlms[0];
+    const target = resolveTargetLocalLlm(settings, models);
     if (!target?.filePath) {
       throw new Error(
         '선택된 로컬 LLM 모델 파일이 없습니다. [설정 → 모델 · API]에서 .gguf 또는 .litertlm 모델을 선택해 주세요.'
@@ -1337,6 +1360,83 @@ export async function ensureLocalLlmLoaded(
 }
 
 /**
+ * Single-flight background preload for chat entry on native Android (`llama_native` / `litert_native`).
+ * Coalesces concurrent calls, skips silently when busy/unconfigured, and schedules idle unload
+ * (with a 45s typing grace window when `llmIdleUnloadSec === 0`).
+ */
+export async function preloadLocalLlm(
+  settings: EngineSettings,
+  models: LocalModel[],
+  options?: { onStatus?: (msg: string) => void }
+): Promise<boolean> {
+  if (!isNativeAndroidApp()) return false;
+  if (
+    settings.activeLlmRuntime !== 'llama_native' &&
+    settings.activeLlmRuntime !== 'litert_native'
+  ) {
+    return false;
+  }
+  if (activeImageRequests > 0 || hasActiveLocalImageSlot() || activeLlmRequests > 0) {
+    return false;
+  }
+
+  const target = resolveTargetLocalLlm(settings, models);
+  if (!target?.filePath) {
+    return false;
+  }
+
+  const isLiteRt =
+    (target.format || '').toUpperCase() === 'LITERT' ||
+    /\.(litertlm|task)$/i.test(target.fileName);
+  const desiredSignature = buildLocalLlmLoadSignature(target.filePath, settings, isLiteRt);
+  const rawIdleSec =
+    typeof settings.llmIdleUnloadSec === 'number' ? settings.llmIdleUnloadSec : 60;
+  const preloadIdleSec = rawIdleSec === 0 ? 45 : rawIdleSec;
+
+  if (lastLoadedSignature && lastLoadedSignature === desiredSignature) {
+    scheduleLocalLlmIdleUnload(preloadIdleSec);
+    return true;
+  }
+
+  if (preloadInFlightPromise && preloadInFlightSignature === desiredSignature) {
+    return preloadInFlightPromise;
+  }
+
+  let run!: Promise<boolean>;
+  run = (async (): Promise<boolean> => {
+    try {
+      if (activeImageRequests > 0 || hasActiveLocalImageSlot() || activeLlmRequests > 0) {
+        return false;
+      }
+      await ensureLocalLlmLoaded(settings, models, options?.onStatus, {
+        requireVision: false,
+      });
+      if (
+        preloadInFlightPromise === run &&
+        lastLoadedSignature === desiredSignature &&
+        activeLlmRequests === 0 &&
+        activeImageRequests === 0 &&
+        !hasActiveLocalImageSlot()
+      ) {
+        scheduleLocalLlmIdleUnload(preloadIdleSec);
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (preloadInFlightPromise === run) {
+        preloadInFlightPromise = null;
+        preloadInFlightSignature = '';
+      }
+    }
+  })();
+
+  preloadInFlightPromise = run;
+  preloadInFlightSignature = desiredSignature;
+  return run;
+}
+
+/**
  * Reference-counted on-device LLM lifecycle wrapper:
  * - Loads the local LLM on demand right before inference (and attaches mmproj if vision is required)
  * - Cancels any pending idle unload while a request is in flight
@@ -1345,7 +1445,7 @@ export async function ensureLocalLlmLoaded(
  */
 export async function preemptAuxiliaryTasksForMainChat(): Promise<void> {
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
   const hasRunningAux = activeAuxRequests > 0 || backgroundAuxControllers.size > 0;
@@ -1606,7 +1706,7 @@ async function unloadAuxEngineNow(
   mainWasLocalAndIntact: boolean
 ): Promise<void> {
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
   if (!isNativeAndroidApp() || !auxKind || auxKind === 'api') {
@@ -1635,7 +1735,7 @@ function scheduleAuxIdleUnload(
   ramThresholdGB: number
 ): void {
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
   if (!isNativeAndroidApp()) return;
@@ -1747,7 +1847,7 @@ export async function runWithAuxiliaryRouting<T>(options: {
           : 'api';
 
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
 
@@ -2169,7 +2269,7 @@ export async function dedicateResourcesForLocalImageGeneration(options?: {
   }
   cancelLocalLlmIdleUnload();
   if (auxIdleUnloadTimer !== null) {
-    window.clearTimeout(auxIdleUnloadTimer);
+    clearLifecycleTimer(auxIdleUnloadTimer);
     auxIdleUnloadTimer = null;
   }
   for (const tid of Array.from(mlKitReleaseTimers.values())) {

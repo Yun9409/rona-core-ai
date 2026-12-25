@@ -437,6 +437,7 @@ export function isLocalOrLanUrl(rawUrl: string): boolean {
       h.endsWith('.lan') ||
       h.endsWith('.home') ||
       h.endsWith('.internal') ||
+      h.endsWith('.ts.net') ||
       /^192\.168\./.test(h) ||
       /^10\./.test(h) ||
       /^172\.(1[6-9]|2\d|3[01])\./.test(h) ||
@@ -2198,9 +2199,9 @@ async function sendLocalLlmChatImpl(
       requestModelName
     );
   if (isLocal) {
-    body.cache_prompt = settings.cachePrompt;
+    body.cache_prompt = settings.cachePrompt !== false;
     if (!wantLocalThinking) {
-      body.reasoning_budget = 0;
+      body.reasoning_budget_tokens = 0;
       body.chat_template_kwargs = {
         enable_thinking: false,
       };
