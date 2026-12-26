@@ -120,14 +120,43 @@ describe('Stage 2: ML Kit 독립형 한국어 음성 라우팅 · 스트리밍 �
     assert.equal(legacyV4Turbo.apply_text_normalization, 'on');
     assert.equal(legacyV4Turbo.voice_settings?.speed, 1.2);
 
-    const v3 = buildElevenLabsTtsPayload({
+    const v3NoStability = buildElevenLabsTtsPayload({
       text: '고표현 테스트입니다.',
       modelId: 'eleven_v3',
-      voiceSettings: { speed: 0.25 },
+      voiceSettings: { speed: 0.25, similarity_boost: 0.8, style: 0.5, use_speaker_boost: true },
     });
-    assert.equal(v3.model_id, 'eleven_v3');
-    assert.equal(v3.language_code, 'ko');
-    assert.equal(v3.voice_settings?.speed, 0.7);
+    assert.equal(v3NoStability.model_id, 'eleven_v3');
+    assert.equal(v3NoStability.language_code, 'ko');
+    assert.equal('voice_settings' in v3NoStability, false, 'eleven_v3는 stability 미지정 시 voice_settings 자체를 생략해야 함');
+
+    const v3DiscreteLow = buildElevenLabsTtsPayload({
+      text: '고표현 안정도 0.0 테스트',
+      modelId: 'eleven_v3',
+      voiceSettings: { stability: 0.12, speed: 1.1, similarity_boost: 0.75, style: 0.2, use_speaker_boost: false },
+    });
+    assert.deepEqual(v3DiscreteLow.voice_settings, { stability: 0.0 });
+
+    const v3DiscreteMid = buildElevenLabsTtsPayload({
+      text: '고표현 안정도 0.5 테스트',
+      modelId: 'eleven_v3',
+      voiceSettings: { stability: 0.42, speed: 0.9 },
+    });
+    assert.deepEqual(v3DiscreteMid.voice_settings, { stability: 0.5 });
+
+    const v3DiscreteHigh = buildElevenLabsTtsPayload({
+      text: '고표현 안정도 1.0 테스트',
+      modelId: 'eleven_v3',
+      voiceSettings: { stability: 0.88, style: 0.9 },
+    });
+    assert.deepEqual(v3DiscreteHigh.voice_settings, { stability: 1.0 });
+
+    const multiV2Speed = buildElevenLabsTtsPayload({
+      text: '속도 클램프 확인',
+      modelId: 'eleven_multilingual_v2',
+      voiceSettings: { speed: 0.3, similarity_boost: 0.8 },
+    });
+    assert.equal(multiV2Speed.voice_settings?.speed, 0.7);
+    assert.equal(multiV2Speed.voice_settings?.similarity_boost, 0.8);
 
     const sanitizedLegacy = sanitizeVoiceRoutingConfig({
       elevenLabsModelId: 'eleven_v4_turbo',

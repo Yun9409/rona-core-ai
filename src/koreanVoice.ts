@@ -848,8 +848,9 @@ export interface ElevenLabsTtsPayload {
  * - 기존 저장값 'eleven_v4_turbo'는 'eleven_turbo_v2_5'로 자동 교정
  * - eleven_multilingual_v2: API가 language_code를 거부하므로 자동으로 생략
  * - eleven_flash_v2_5 / eleven_turbo_v2_5: 한국어 발음 정규화를 위해 language_code: 'ko' + apply_text_normalization: 'on' 자동 주입
- * - eleven_v3: language_code: 'ko' 포함
- * - voice_settings.speed는 0.7 ~ 1.2 범위로 안전 클램프
+ * - eleven_v3: language_code: 'ko' 포함. ElevenV3VoiceSettings 규격상 speed/similarity_boost/style/use_speaker_boost를 절대 포함하지 않으며,
+ *   stability가 명시된 경우에만 0.0 / 0.5 / 1.0 중 가장 가까운 이산값 하나만 전송 (미명시 시 voice_settings 자체 생략)
+ * - 그 외 모델: voice_settings.speed는 0.7 ~ 1.2 범위로 안전 클램프
  */
 export function buildElevenLabsTtsPayload(input: ElevenLabsTtsPayloadInput): ElevenLabsTtsPayload {
   const rawModelId = (input.modelId || 'eleven_flash_v2_5').trim();
@@ -885,7 +886,14 @@ export function buildElevenLabsTtsPayload(input: ElevenLabsTtsPayloadInput): Ele
     }
   }
 
-  if (input.voiceSettings && Object.keys(input.voiceSettings).length > 0) {
+  if (modelId === 'eleven_v3') {
+    const rawStability = input.voiceSettings?.stability;
+    if (typeof rawStability === 'number' && Number.isFinite(rawStability)) {
+      const clamped = Math.max(0, Math.min(1, rawStability));
+      const discreteStability = Math.round(clamped * 2) / 2;
+      payload.voice_settings = { stability: discreteStability };
+    }
+  } else if (input.voiceSettings && Object.keys(input.voiceSettings).length > 0) {
     const nextSettings = { ...input.voiceSettings };
     if (typeof nextSettings.speed === 'number') {
       if (Number.isFinite(nextSettings.speed)) {
