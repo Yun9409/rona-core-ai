@@ -21,3 +21,8 @@ export const DEFAULT_MLKIT_GENAI_SETTINGS: MlKitGenAiSettings = {
   preferredTtsRate: 1.0,
   preferredTtsPitch: 1.0,
 };
+
+export const DEFAULT_AUTONOMOUS_TOOL_SETTINGS = {
+  autonomousToolsEnabled: true,
+  autonomousWebSearchEnabled: true,
+} as const;

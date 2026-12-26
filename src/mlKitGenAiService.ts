@@ -317,25 +317,37 @@ export const MLKIT_AGENT_TOOLS: Array<{
 }> = [
   {
     id: 'search_lorebook',
-    label: '로어북 검색 (search_lorebook)',
+    label: '로어북 검색',
     description: '캐릭터 로어북과 세계관 설정 항목을 실시간 검색합니다.',
     surface: '1:1 · 그룹 채팅',
   },
   {
     id: 'search_ltm',
-    label: '장기기억 검색 (search_ltm)',
+    label: '장기기억 검색',
     description: '과거 대화에서 결정화된 LTM 기억 노드를 조회합니다.',
     surface: '1:1 · 그룹 채팅',
   },
   {
+    id: 'web_search',
+    label: '실시간 웹 검색',
+    description: '최신 정보나 외부 사실 확인이 필요할 때 웹을 자율 검색합니다.',
+    surface: '1:1 · 그룹 채팅',
+  },
+  {
+    id: 'read_webpage',
+    label: '웹페이지 본문 읽기',
+    description: '검색 결과나 지정된 웹페이지의 본문을 정제해 읽어옵니다.',
+    surface: '1:1 · 그룹 채팅',
+  },
+  {
     id: 'prepare_scene_prompt',
-    label: '장면 프롬프트 준비 (prepare_scene_prompt)',
+    label: '장면 프롬프트 준비',
     description: '현재 대화 맥락에서 이미지 생성용 장면 태그 초안을 구성합니다.',
     surface: '1:1 채팅',
   },
   {
     id: 'search_worldview_lore',
-    label: '세계관 자료 검색 (search_worldview_lore)',
+    label: '세계관 자료 검색',
     description: '캐릭터 공방 AI 상담 시 공유 세계관과 로어북을 참조합니다.',
     surface: '캐릭터 공방',
   },
