@@ -19,7 +19,9 @@ import {
   getActiveAiCoreRuntimeInfo,
   getActiveLlamaRuntimeInfo,
   getActiveLiteRtRuntimeInfo,
+  getCachedEngineStatus,
   getEffectiveContextSizeForRuntime,
+  invalidateEngineStatusCache,
   isRemoteCloudApiSettings,
   registerActiveLocalLlmController,
   unregisterActiveLocalLlmController,
@@ -669,7 +671,7 @@ async function resolveLoopbackToken(endpointUrl: string, token?: string): Promis
       if (cached) return cached;
     }
     try {
-      const st = await KoraOnDevice.getEngineStatus();
+      const st = await getCachedEngineStatus({ light: true });
       let llmPort: number | undefined;
       if (st?.llamaBaseUrl) {
         try {
@@ -954,12 +956,182 @@ function stripThinkingIfDisabled(raw: string, keepThinking: boolean): string {
   return raw.replace(/<(think|thought)>[\s\S]*?<\/\1>\s*/gi, '').trim();
 }
 
+export interface IncrementalThinkingParser {
+  pushContent(delta: string): void;
+  pushReasoning(delta: string): void;
+  getSnapshot(): LlmStreamUpdate;
+  finalize(): LlmStreamUpdate;
+}
+
 /**
- * Estimates BPE token count for mixed Korean/Japanese/Chinese + ASCII/English text
- * using a zero-allocation charCode scan.
+ * O(|delta|) incremental state machine for streaming `<think>` / `<thought>` tag extraction
+ * with exact output parity to `extractThinkingAndContent` (including orphan closing tags,
+ * nested/mismatched tags, partial tags split across SSE chunk boundaries, and external reasoning).
  */
-export function estimateTextTokens(text: string): number {
-  if (!text) return 0;
+export function createIncrementalThinkingParser(): IncrementalThinkingParser {
+  let externalReasoning = '';
+  let visibleText = '';
+  let hasNonWhitespaceVisible = false;
+  let currentThought = '';
+  const completedThoughtParts: string[] = [];
+  let inThink = false;
+  let activeTag: 'think' | 'thought' | null = null;
+  let hasSeenOpenTag = false;
+  let hasHandledOrphanClose = false;
+  let pendingTagBuf = '';
+
+  const appendVisible = (segment: string) => {
+    if (!segment) return;
+    if (!hasNonWhitespaceVisible) {
+      const trimmed = segment.replace(/^\s+/, '');
+      if (!trimmed) return;
+      visibleText += trimmed;
+      hasNonWhitespaceVisible = true;
+      return;
+    }
+    visibleText += segment;
+  };
+
+  const appendActive = (segment: string) => {
+    if (!segment) return;
+    if (inThink) {
+      currentThought += segment;
+    } else {
+      appendVisible(segment);
+    }
+  };
+
+  const pushContent = (delta: string) => {
+    if (!delta) return;
+    const buf = pendingTagBuf ? pendingTagBuf + delta : delta;
+    pendingTagBuf = '';
+    let cursor = 0;
+    const len = buf.length;
+
+    while (cursor < len) {
+      const ltIdx = buf.indexOf('<', cursor);
+      if (ltIdx === -1) {
+        appendActive(cursor === 0 ? buf : buf.slice(cursor));
+        break;
+      }
+      if (ltIdx > cursor) {
+        appendActive(buf.slice(cursor, ltIdx));
+        cursor = ltIdx;
+      }
+
+      const avail = len - cursor;
+      const probe = buf.slice(cursor, cursor + 10).toLowerCase();
+
+      if (inThink) {
+        const closeTag = activeTag === 'thought' ? '</thought>' : '</think>';
+        if (probe.startsWith(closeTag)) {
+          const clean = currentThought.trim();
+          if (clean) completedThoughtParts.push(clean);
+          currentThought = '';
+          inThink = false;
+          activeTag = null;
+          cursor += closeTag.length;
+          continue;
+        }
+        if (avail < closeTag.length && closeTag.startsWith(probe)) {
+          pendingTagBuf = buf.slice(cursor);
+          break;
+        }
+        appendActive('<');
+        cursor += 1;
+      } else {
+        if (probe.startsWith('<think>')) {
+          inThink = true;
+          activeTag = 'think';
+          hasSeenOpenTag = true;
+          cursor += 7;
+          continue;
+        }
+        if (probe.startsWith('<thought>')) {
+          inThink = true;
+          activeTag = 'thought';
+          hasSeenOpenTag = true;
+          cursor += 9;
+          continue;
+        }
+        const allowOrphanClose = !hasSeenOpenTag && !hasHandledOrphanClose;
+        if (allowOrphanClose && probe.startsWith('</thought>')) {
+          const clean = visibleText.trim();
+          if (clean) completedThoughtParts.push(clean);
+          visibleText = '';
+          hasNonWhitespaceVisible = false;
+          hasHandledOrphanClose = true;
+          cursor += 10;
+          continue;
+        }
+        if (allowOrphanClose && probe.startsWith('</think>')) {
+          const clean = visibleText.trim();
+          if (clean) completedThoughtParts.push(clean);
+          visibleText = '';
+          hasNonWhitespaceVisible = false;
+          hasHandledOrphanClose = true;
+          cursor += 8;
+          continue;
+        }
+        const isPartialCandidate =
+          (avail < 7 && '<think>'.startsWith(probe)) ||
+          (avail < 9 && '<thought>'.startsWith(probe)) ||
+          (allowOrphanClose && avail < 8 && '</think>'.startsWith(probe)) ||
+          (allowOrphanClose && avail < 10 && '</thought>'.startsWith(probe));
+        if (isPartialCandidate) {
+          pendingTagBuf = buf.slice(cursor);
+          break;
+        }
+        appendActive('<');
+        cursor += 1;
+      }
+    }
+  };
+
+  const pushReasoning = (delta: string) => {
+    if (!delta) return;
+    externalReasoning += delta;
+  };
+
+  const getSnapshot = (): LlmStreamUpdate => {
+    const trimmedExternal = externalReasoning ? externalReasoning.trim() : '';
+    const activePartial = inThink && currentThought ? currentThought.trim() : '';
+    let thinking = '';
+    if (trimmedExternal || completedThoughtParts.length > 0 || activePartial) {
+      const parts: string[] = [];
+      if (trimmedExternal) parts.push(trimmedExternal);
+      for (let i = 0; i < completedThoughtParts.length; i++) {
+        parts.push(completedThoughtParts[i]);
+      }
+      if (activePartial) parts.push(activePartial);
+      thinking = parts.join('\n\n');
+    }
+    const isThinking = inThink || Boolean(trimmedExternal && !hasNonWhitespaceVisible);
+    return {
+      content: visibleText,
+      thinking,
+      isThinking,
+    };
+  };
+
+  const finalize = (): LlmStreamUpdate => {
+    if (pendingTagBuf) {
+      const tail = pendingTagBuf;
+      pendingTagBuf = '';
+      appendActive(tail);
+    }
+    return getSnapshot();
+  };
+
+  return {
+    pushContent,
+    pushReasoning,
+    getSnapshot,
+    finalize,
+  };
+}
+
+function countCjkChars(text: string): number {
   let cjkCount = 0;
   const len = text.length;
   for (let i = 0; i < len; i++) {
@@ -976,7 +1148,17 @@ export function estimateTextTokens(text: string): number {
       cjkCount++;
     }
   }
-  const otherCount = len - cjkCount;
+  return cjkCount;
+}
+
+/**
+ * Estimates BPE token count for mixed Korean/Japanese/Chinese + ASCII/English text
+ * using a zero-allocation charCode scan.
+ */
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  const cjkCount = countCjkChars(text);
+  const otherCount = text.length - cjkCount;
   return Math.max(1, Math.ceil(cjkCount * 0.78 + otherCount * 0.28));
 }
 
@@ -986,23 +1168,8 @@ export function estimateTextTokens(text: string): number {
  */
 export function estimateLiteRtTextTokens(text: string): number {
   if (!text) return 0;
-  let cjkCount = 0;
-  const len = text.length;
-  for (let i = 0; i < len; i++) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0xac00 && code <= 0xd7af) ||
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0x3400 && code <= 0x4dbf) ||
-      (code >= 0x3040 && code <= 0x30ff) ||
-      (code >= 0x3130 && code <= 0x318f) ||
-      (code >= 0x1100 && code <= 0x11ff) ||
-      (code >= 0xf900 && code <= 0xfaff)
-    ) {
-      cjkCount++;
-    }
-  }
-  const otherCount = len - cjkCount;
+  const cjkCount = countCjkChars(text);
+  const otherCount = text.length - cjkCount;
   return Math.max(1, Math.ceil(cjkCount * 1.25 + otherCount * 0.35));
 }
 
@@ -1165,12 +1332,35 @@ function compactSystemInstructionWithProtection(
 
   const joinSections = () =>
     sections
-      .map((s) => s.content.trim())
+      .map((s) => s.content)
       .filter(Boolean)
       .join('\n\n');
 
-  if (estimator(joinSections()) <= allowedTokens) {
+  const sectionTokens = new Array<number>(sections.length);
+  let totalTokens = 0;
+  let nonEmptyCount = 0;
+  for (let i = 0; i < sections.length; i++) {
+    const trimmed = sections[i].content.trim();
+    sections[i].content = trimmed;
+    if (trimmed) {
+      const tok = estimator(trimmed);
+      sectionTokens[i] = tok;
+      totalTokens += tok;
+      nonEmptyCount++;
+    } else {
+      sectionTokens[i] = 0;
+    }
+  }
+
+  const sepUpperBound = nonEmptyCount > 1 ? nonEmptyCount - 1 : 0;
+  if (totalTokens + sepUpperBound <= allowedTokens) {
     return { text: joinSections(), compactedSections: [] };
+  }
+  if (totalTokens <= allowedTokens) {
+    const joined = joinSections();
+    if (estimator(joined) <= allowedTokens) {
+      return { text: joined, compactedSections: [] };
+    }
   }
 
   const compactedSections: string[] = [];
@@ -1183,36 +1373,45 @@ function compactSystemInstructionWithProtection(
   ];
 
   for (const kinds of passOrder) {
-    const currentJoined = joinSections();
-    const currentTok = estimator(currentJoined);
-    if (currentTok <= allowedTokens) break;
+    if (totalTokens <= allowedTokens) break;
 
-    const targets = sections.filter((s) => s.content.trim() && kinds.includes(s.kind));
-    if (targets.length === 0) continue;
+    const targetIndices: number[] = [];
+    let tierTok = 0;
+    for (let i = 0; i < sections.length; i++) {
+      if (sections[i].content && kinds.includes(sections[i].kind)) {
+        targetIndices.push(i);
+        tierTok += sectionTokens[i];
+      }
+    }
+    if (targetIndices.length === 0) continue;
 
-    const targetToks = targets.map((s) => estimator(s.content));
-    const tierTok = targetToks.reduce((a, b) => a + b, 0);
-    const otherTok = Math.max(0, currentTok - tierTok);
+    const otherTok = Math.max(0, totalTokens - tierTok);
     const availableForTier = allowedTokens - otherTok - 8;
 
     if (availableForTier <= 48) {
-      for (const sec of targets) {
-        sec.content = '';
-        compactedSections.push(`${sec.label} (생략)`);
+      for (const idx of targetIndices) {
+        totalTokens -= sectionTokens[idx];
+        sectionTokens[idx] = 0;
+        sections[idx].content = '';
+        compactedSections.push(`${sections[idx].label} (생략)`);
       }
       continue;
     }
 
     if (tierTok > availableForTier) {
-      for (let i = 0; i < targets.length; i++) {
-        const sec = targets[i];
-        const secTok = targetToks[i];
+      for (const idx of targetIndices) {
+        const sec = sections[idx];
+        const secTok = sectionTokens[idx];
         const share = Math.max(
           48,
           Math.floor((secTok / Math.max(1, tierTok)) * availableForTier)
         );
         if (secTok > share) {
-          sec.content = compactTextToTokenBudget(sec.content, share, estimator);
+          const compacted = compactTextToTokenBudget(sec.content, share, estimator).trim();
+          const newTok = compacted ? estimator(compacted) : 0;
+          sec.content = compacted;
+          totalTokens += newTok - secTok;
+          sectionTokens[idx] = newTok;
           compactedSections.push(`${sec.label} (압축)`);
         }
       }
@@ -1263,15 +1462,58 @@ export interface LlmChatMessage {
   images?: string[];
 }
 
+function readBlobAsDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('이미지 파일을 읽지 못했습니다.'));
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.readAsDataURL(blob);
+  });
+}
+
 /**
  * Downscales and compresses an attached image File to a JPEG data URL
  * suitable for on-device Vision (mmproj / LiteRT-LM) and Vision APIs.
+ * Uses non-blocking `createImageBitmap` + `OffscreenCanvas.convertToBlob` when supported,
+ * cleanly falling back to `Image` + `<canvas>`.
  */
-export function compressImageFileToDataUrl(
+export async function compressImageFileToDataUrl(
   file: File,
   maxSide = 1280,
   quality = 0.86
 ): Promise<string> {
+  if (typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined') {
+    let bitmap: ImageBitmap | null = null;
+    try {
+      bitmap = await createImageBitmap(file);
+      const w = bitmap.width || 1024;
+      const h = bitmap.height || 1024;
+      const scale = Math.min(1, maxSide / Math.max(w, h));
+      const targetW = Math.max(1, Math.round(w * scale));
+      const targetH = Math.max(1, Math.round(h * scale));
+      const offscreen = new OffscreenCanvas(targetW, targetH);
+      const ctx = offscreen.getContext('2d');
+      if (ctx && typeof offscreen.convertToBlob === 'function') {
+        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+        const blob = await offscreen.convertToBlob({ type: 'image/jpeg', quality });
+        if (blob && blob.size > 0) {
+          const dataUrl = await readBlobAsDataUrl(blob);
+          if (dataUrl) return dataUrl;
+        }
+      }
+    } catch {
+      // Fall back cleanly to Image + HTMLCanvasElement path below
+    } finally {
+      if (bitmap) {
+        try {
+          bitmap.close();
+        } catch {
+          // Ignore bitmap cleanup failure
+        }
+      }
+    }
+  }
+
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('이미지 파일을 읽지 못했습니다.'));
@@ -1616,6 +1858,33 @@ async function runWithTrackedLocalLlmSignal<T>(
       externalSignal.removeEventListener('abort', onExternalAbort);
     }
   }
+}
+
+// ==================== ML-16: Minimal OpenAI Body Model Cache ====================
+
+const MAX_MINIMAL_BODY_MODEL_CACHE = 64;
+const minimalOpenAiBodyModels = new Set<string>();
+
+function buildMinimalBodyCacheKey(
+  completionsUrl: string,
+  modelName: string,
+  isLocal: boolean
+): string {
+  return `${isLocal ? 'L' : 'R'}|${completionsUrl.trim().toLowerCase()}|${(modelName || '').trim().toLowerCase()}`;
+}
+
+function markModelRequiresMinimalOpenAiBody(key: string): void {
+  if (minimalOpenAiBodyModels.has(key)) {
+    minimalOpenAiBodyModels.delete(key);
+  } else if (minimalOpenAiBodyModels.size >= MAX_MINIMAL_BODY_MODEL_CACHE) {
+    const oldest = minimalOpenAiBodyModels.values().next().value;
+    if (oldest !== undefined) minimalOpenAiBodyModels.delete(oldest);
+  }
+  minimalOpenAiBodyModels.add(key);
+}
+
+export function clearMinimalOpenAiBodyCache(): void {
+  minimalOpenAiBodyModels.clear();
 }
 
 /**
@@ -2350,6 +2619,15 @@ async function sendLocalLlmChatImpl(
         : Math.min(4096, safeMaxFallback),
   });
 
+  const minimalBodyCacheKey = buildMinimalBodyCacheKey(
+    completionsUrl,
+    requestModelName,
+    isLocal
+  );
+  const preferCachedMinimalBody =
+    !options?.jsonMode && minimalOpenAiBodyModels.has(minimalBodyCacheKey);
+  const initialRequestBody = preferCachedMinimalBody ? buildMinimalOpenAiBody() : body;
+
   const initialTimeoutMs =
     Math.max(30, Math.min(600, Math.round(settings.requestTimeoutSec ?? 180))) * 1000;
   const streamIdleMs =
@@ -2398,19 +2676,24 @@ async function sendLocalLlmChatImpl(
       if (signal) {
         signal.addEventListener('abort', onExternalAbort, { once: true });
       }
-      let idleTimer: ReturnType<typeof setTimeout> | null = setTimeout(
-        () => streamController.abort(),
-        initialTimeoutMs
-      );
-      const resetIdleTimer = (ms = streamIdleMs) => {
-        if (idleTimer !== null) clearTimeout(idleTimer);
-        idleTimer = setTimeout(() => streamController.abort(), ms);
+      let lastActivityAt = Date.now();
+      let activeIdleLimitMs = initialTimeoutMs;
+      const markStreamActivity = (limitMs = streamIdleMs) => {
+        lastActivityAt = Date.now();
+        activeIdleLimitMs = limitMs;
       };
+      const watchdogPeriodMs = Math.min(
+        1000,
+        Math.max(250, Math.floor(Math.min(initialTimeoutMs, streamIdleMs) / 4))
+      );
+      const idleWatchdog: ReturnType<typeof setInterval> = setInterval(() => {
+        if (Date.now() - lastActivityAt >= activeIdleLimitMs) {
+          streamController.abort();
+        }
+      }, watchdogPeriodMs);
 
       let receivedAnyChunk = false;
       let isHttpErrorStatus = false;
-      let rawContentAcc = '';
-      let reasoningAcc = '';
       let resolvedModel = '';
       let fellBackToNonStream = false;
 
@@ -2418,19 +2701,19 @@ async function sendLocalLlmChatImpl(
         let res = await streamFetch(streamUrl, {
           method: 'POST',
           headers: { ...headers, Accept: 'text/event-stream, application/json' },
-          body: JSON.stringify({ ...body, stream: true }),
+          body: JSON.stringify({ ...initialRequestBody, stream: true }),
           signal: streamController.signal,
         });
 
         if (isLocal && (res.status === 400 || res.status === 500)) {
           const firstErrBody = await res.clone().text().catch(() => '');
-          resetIdleTimer(initialTimeoutMs);
+          markStreamActivity(initialTimeoutMs);
           if (/exceed_context_size|exceeds the available context|n_ctx|too many tokens|maximum context/i.test(firstErrBody)) {
             const tighter = fitMessagesToContextBudget(systemInstruction, messages, settings, {
               budgetScale: 0.62,
             });
             const tighterBody: Record<string, unknown> = {
-              ...body,
+              ...initialRequestBody,
               messages: buildFormattedMessages(tighter),
               stream: true,
             };
@@ -2440,17 +2723,20 @@ async function sendLocalLlmChatImpl(
               body: JSON.stringify(tighterBody),
               signal: streamController.signal,
             });
-          } else {
+          } else if (!preferCachedMinimalBody) {
             res = await streamFetch(streamUrl, {
               method: 'POST',
               headers: { ...headers, Accept: 'text/event-stream, application/json' },
               body: JSON.stringify({ ...buildMinimalOpenAiBody(), stream: true }),
               signal: streamController.signal,
             });
+            if (res.ok && !options?.jsonMode) {
+              markModelRequiresMinimalOpenAiBody(minimalBodyCacheKey);
+            }
           }
         } else if (options?.jsonMode && (res.status === 400 || res.status === 422)) {
           const firstErrBody = await res.clone().text().catch(() => '');
-          resetIdleTimer(initialTimeoutMs);
+          markStreamActivity(initialTimeoutMs);
           res = await streamFetch(streamUrl, {
             method: 'POST',
             headers: { ...headers, Accept: 'text/event-stream, application/json' },
@@ -2460,14 +2746,17 @@ async function sendLocalLlmChatImpl(
             }),
             signal: streamController.signal,
           });
-        } else if (!isLocal && (res.status === 400 || res.status === 422)) {
-          resetIdleTimer(initialTimeoutMs);
+        } else if (!isLocal && !preferCachedMinimalBody && (res.status === 400 || res.status === 422)) {
+          markStreamActivity(initialTimeoutMs);
           res = await streamFetch(streamUrl, {
             method: 'POST',
             headers: { ...headers, Accept: 'text/event-stream, application/json' },
             body: JSON.stringify({ ...buildMinimalOpenAiBody(), stream: true }),
             signal: streamController.signal,
           });
+          if (res.ok && !options?.jsonMode) {
+            markModelRequiresMinimalOpenAiBody(minimalBodyCacheKey);
+          }
         }
 
         if (!res.ok) {
@@ -2494,6 +2783,7 @@ async function sendLocalLlmChatImpl(
         if (res.body && !ctype.includes('application/json')) {
           const reader = res.body.getReader();
           const decoder = new TextDecoder('utf-8');
+          const thinkParser = createIncrementalThinkingParser();
           let sseBuf = '';
           let lastEmitAt = 0;
           let pendingEmitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2501,8 +2791,22 @@ async function sendLocalLlmChatImpl(
           let firstTokenAtMs: number | null = null;
           let firstTokenEst = 0;
           let sseDeltaCount = 0;
+          let streamCjkChars = 0;
+          let streamOtherChars = 0;
+          let estimatedTokens = 0;
           let serverTimingsTps: number | undefined = undefined;
           const STREAM_EMIT_INTERVAL_MS = 40;
+
+          const recordDeltaTokens = (deltaText: string) => {
+            if (!deltaText) return;
+            const cjk = countCjkChars(deltaText);
+            streamCjkChars += cjk;
+            streamOtherChars += deltaText.length - cjk;
+            estimatedTokens = Math.max(
+              1,
+              Math.ceil(streamCjkChars * 0.78 + streamOtherChars * 0.28)
+            );
+          };
 
           const computeLiveDecodeTps = (): number | undefined => {
             if (serverTimingsTps !== undefined && serverTimingsTps > 0) {
@@ -2511,10 +2815,9 @@ async function sendLocalLlmChatImpl(
             if (firstTokenAtMs === null) return undefined;
             const elapsedSec = (performance.now() - firstTokenAtMs) / 1000;
             if (elapsedSec < 0.25 || sseDeltaCount < 2) return undefined;
-            const estTotal = estimateTextTokens(rawContentAcc + reasoningAcc);
             const decodedTokens = isLocal
-              ? Math.max(sseDeltaCount - 1, estTotal - firstTokenEst)
-              : Math.max(1, estTotal - firstTokenEst);
+              ? Math.max(sseDeltaCount - 1, estimatedTokens - firstTokenEst)
+              : Math.max(1, estimatedTokens - firstTokenEst);
             return decodedTokens > 0
               ? Math.round((decodedTokens / elapsedSec) * 10) / 10
               : undefined;
@@ -2532,7 +2835,7 @@ async function sendLocalLlmChatImpl(
               clearPendingEmit();
               lastEmitAt = Date.now();
               onStream({
-                ...extractThinkingAndContent(rawContentAcc, reasoningAcc),
+                ...thinkParser.getSnapshot(),
                 tokensPerSec: computeLiveDecodeTps(),
               });
               return;
@@ -2543,7 +2846,7 @@ async function sendLocalLlmChatImpl(
               clearPendingEmit();
               lastEmitAt = now;
               onStream({
-                ...extractThinkingAndContent(rawContentAcc, reasoningAcc),
+                ...thinkParser.getSnapshot(),
                 tokensPerSec: computeLiveDecodeTps(),
               });
             } else if (pendingEmitTimer === null) {
@@ -2551,7 +2854,7 @@ async function sendLocalLlmChatImpl(
                 pendingEmitTimer = null;
                 lastEmitAt = Date.now();
                 onStream({
-                  ...extractThinkingAndContent(rawContentAcc, reasoningAcc),
+                  ...thinkParser.getSnapshot(),
                   tokensPerSec: computeLiveDecodeTps(),
                 });
               }, STREAM_EMIT_INTERVAL_MS - elapsed);
@@ -2619,20 +2922,24 @@ async function sendLocalLlmChatImpl(
               const d = ch?.delta;
               let gotTokenDelta = false;
               if (d?.reasoning_content) {
-                reasoningAcc += d.reasoning_content;
+                thinkParser.pushReasoning(d.reasoning_content);
+                recordDeltaTokens(d.reasoning_content);
                 hasNewDelta = true;
                 gotTokenDelta = true;
               } else if (d?.reasoning) {
-                reasoningAcc += d.reasoning;
+                thinkParser.pushReasoning(d.reasoning);
+                recordDeltaTokens(d.reasoning);
                 hasNewDelta = true;
                 gotTokenDelta = true;
               }
               if (typeof d?.content === 'string' && d.content.length > 0) {
-                rawContentAcc += d.content;
+                thinkParser.pushContent(d.content);
+                recordDeltaTokens(d.content);
                 hasNewDelta = true;
                 gotTokenDelta = true;
               } else if (typeof ch?.text === 'string' && ch.text.length > 0) {
-                rawContentAcc += ch.text;
+                thinkParser.pushContent(ch.text);
+                recordDeltaTokens(ch.text);
                 hasNewDelta = true;
                 gotTokenDelta = true;
               }
@@ -2640,7 +2947,7 @@ async function sendLocalLlmChatImpl(
                 sseDeltaCount += 1;
                 if (firstTokenAtMs === null) {
                   firstTokenAtMs = performance.now();
-                  firstTokenEst = estimateTextTokens(rawContentAcc + reasoningAcc);
+                  firstTokenEst = estimatedTokens;
                 }
               }
             }
@@ -2651,7 +2958,7 @@ async function sendLocalLlmChatImpl(
               const { value, done } = await reader.read();
               if (done) break;
               receivedAnyChunk = true;
-              resetIdleTimer(streamIdleMs);
+              markStreamActivity(streamIdleMs);
               sseBuf += decoder.decode(value, { stream: true });
 
               let lineStart = 0;
@@ -2695,7 +3002,7 @@ async function sendLocalLlmChatImpl(
             clearPendingEmit();
           }
 
-          const finalParsed = extractThinkingAndContent(rawContentAcc, reasoningAcc);
+          const finalParsed = thinkParser.finalize();
           onStream({ ...finalParsed, isThinking: false, tokensPerSec: computeLiveDecodeTps() });
           return {
             text: finalParsed.content,
@@ -2739,7 +3046,8 @@ async function sendLocalLlmChatImpl(
         }
         if (!receivedAnyChunk && !isHttpErrorStatus && isNativeAndroidApp()) {
           if (isLoopbackHttpUrl(streamUrl)) {
-            const st = await KoraOnDevice.getEngineStatus().catch(() => null);
+            invalidateEngineStatusCache();
+            const st = await getCachedEngineStatus({ light: false, forceRefresh: true }).catch(() => null);
             if (settings.activeLlmRuntime === 'llama_native' && st && !st.llamaRunning) {
               throw new Error(
                 `내장 llama.cpp 서버가 응답 생성 중 종료되었습니다.${
@@ -2752,10 +3060,13 @@ async function sendLocalLlmChatImpl(
             fellBackToNonStream = true;
           }
         } else {
+          if (isNativeAndroidApp() && isLoopbackHttpUrl(streamUrl)) {
+            invalidateEngineStatusCache();
+          }
           throw err;
         }
       } finally {
-        if (idleTimer !== null) clearTimeout(idleTimer);
+        clearInterval(idleWatchdog);
         if (signal) signal.removeEventListener('abort', onExternalAbort);
       }
 
@@ -2776,7 +3087,7 @@ async function sendLocalLlmChatImpl(
       {
         method: 'POST',
         headers,
-        body: JSON.stringify(body),
+        body: JSON.stringify(initialRequestBody),
       },
       initialTimeoutMs,
       signal
@@ -2792,12 +3103,12 @@ async function sendLocalLlmChatImpl(
           {
             method: 'POST',
             headers,
-            body: JSON.stringify({ ...body, messages: buildFormattedMessages(tighter) }),
+            body: JSON.stringify({ ...initialRequestBody, messages: buildFormattedMessages(tighter) }),
           },
           initialTimeoutMs,
           signal
         );
-      } else {
+      } else if (!preferCachedMinimalBody) {
         res = await safeFetch(
           completionsUrl,
           {
@@ -2808,8 +3119,11 @@ async function sendLocalLlmChatImpl(
           initialTimeoutMs,
           signal
         );
+        if (res.ok && !options?.jsonMode) {
+          markModelRequiresMinimalOpenAiBody(minimalBodyCacheKey);
+        }
       }
-    } else if (res.status === 400 || res.status === 422) {
+    } else if (!preferCachedMinimalBody && (res.status === 400 || res.status === 422)) {
       const firstErrBody = await res.clone().text().catch(() => '');
       const fallbackBody = options?.jsonMode
         ? buildJsonModeFallbackBody(body, firstErrBody)
@@ -2824,6 +3138,9 @@ async function sendLocalLlmChatImpl(
         initialTimeoutMs,
         signal
       );
+      if (res.ok && !options?.jsonMode) {
+        markModelRequiresMinimalOpenAiBody(minimalBodyCacheKey);
+      }
     }
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -2900,13 +3217,16 @@ async function sendLocalLlmChatImpl(
     return { proxyRes, proxyData };
   };
 
-  let { proxyRes: res, proxyData: data } = await sendViaProxy(body);
-  if (!res.ok && (res.status === 400 || res.status === 422)) {
+  let { proxyRes: res, proxyData: data } = await sendViaProxy(initialRequestBody);
+  if (!res.ok && !preferCachedMinimalBody && (res.status === 400 || res.status === 422)) {
     ({ proxyRes: res, proxyData: data } = await sendViaProxy(
       options?.jsonMode
         ? buildJsonModeFallbackBody(body, data.error || '')
         : buildMinimalOpenAiBody()
     ));
+    if (res.ok && !options?.jsonMode) {
+      markModelRequiresMinimalOpenAiBody(minimalBodyCacheKey);
+    }
   }
   if (!res.ok) {
     throw createHttpStatusError(

@@ -6,7 +6,7 @@ import type {
   MlKitGenAiFeatureId,
 } from './types/studio';
 import { DEFAULT_AUXILIARY_MODEL_ROUTING } from './data/defaults';
-import { coreAiNativeBridge } from './adapters';
+import { coreAiNativeBridge, getCoreAiAdapters } from './adapters';
 import type {
   AiCoreAvailabilityStatus,
   AiCoreStatusResult,
@@ -75,6 +75,71 @@ let activeAuxRuntimeKind: 'aicore' | 'llama' | 'litert' | 'api' | null = null;
 let activeAuxMainRuntimeKind: ActiveLlmRuntime | null = null;
 let visibilityHookInstalled = false;
 let nextActivityId = 1;
+
+// ==================== Short-TTL Engine Status Cache (ML-15 / MM-13) ====================
+
+const ENGINE_STATUS_CACHE_TTL_MS = 2500;
+const ENGINE_CLEAN_UNLOAD_REUSE_MS = 1500;
+const ENGINE_MEMORY_TRIM_DEDUP_MS = 500;
+
+interface LoadedReadyMeta {
+  signature: string;
+  isLiteRt: boolean;
+  modelPath: string;
+  wantLiteRtVision: boolean;
+  expectedDraftPath: string;
+  desiredMmprojPath: string;
+  mmprojDisabled: boolean;
+}
+
+let cachedEngineStatus: OnDeviceEngineStatus | null = null;
+let cachedEngineStatusAt = 0;
+let cachedEngineStatusLight = true;
+let cachedEngineStatusAdapterRef: unknown = null;
+let lastLoadedReadyAt = 0;
+let lastLoadedReadyMeta: LoadedReadyMeta | null = null;
+let lastCleanUnloadAt = 0;
+let lastCleanUnloadAdapterRef: unknown = null;
+let lastEngineMemoryTrimAt = 0;
+let lastEngineMemoryTrimAdapterRef: unknown = null;
+
+export function invalidateEngineStatusCache(): void {
+  cachedEngineStatus = null;
+  cachedEngineStatusAt = 0;
+  lastLoadedReadyAt = 0;
+  lastLoadedReadyMeta = null;
+  lastCleanUnloadAt = 0;
+  lastCleanUnloadAdapterRef = null;
+}
+
+export async function getCachedEngineStatus(options?: {
+  light?: boolean;
+  forceRefresh?: boolean;
+  maxAgeMs?: number;
+}): Promise<OnDeviceEngineStatus> {
+  const adapterRef = getCoreAiAdapters().nativeBridge.KoraOnDevice;
+  if (cachedEngineStatusAdapterRef !== adapterRef) {
+    invalidateEngineStatusCache();
+    cachedEngineStatusAdapterRef = adapterRef;
+  }
+  const wantLight = options?.light !== false;
+  const maxAgeMs = options?.maxAgeMs ?? ENGINE_STATUS_CACHE_TTL_MS;
+  const now = Date.now();
+  if (
+    !options?.forceRefresh &&
+    cachedEngineStatus &&
+    now - cachedEngineStatusAt < maxAgeMs &&
+    (wantLight || !cachedEngineStatusLight)
+  ) {
+    return cachedEngineStatus;
+  }
+  const status = await KoraOnDevice.getEngineStatus(wantLight ? { light: true } : undefined);
+  cachedEngineStatus = status;
+  cachedEngineStatusAt = Date.now();
+  cachedEngineStatusLight = wantLight;
+  cachedEngineStatusAdapterRef = adapterRef;
+  return status;
+}
 const activeActivityEntries: LocalActivityEntry[] = [];
 const activityListeners = new Set<(snap: LocalEngineActivitySnapshot) => void>();
 const backgroundLlmControllers = new Set<AbortController>();
@@ -883,6 +948,7 @@ function ensureVisibilityUnloadHook(): void {
   visibilityHookInstalled = true;
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) {
+      invalidateEngineStatusCache();
       return;
     }
     // Respect user's idle timeout instead of force-unloading after 5s while KeepAlive service keeps app alive
@@ -1028,6 +1094,17 @@ function withLocalEngineLock<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 function dispatchEngineMemoryTrim(): void {
+  const adapterRef = getCoreAiAdapters().nativeBridge.KoraOnDevice;
+  const now = Date.now();
+  if (
+    lastEngineMemoryTrimAdapterRef === adapterRef &&
+    lastEngineMemoryTrimAt > 0 &&
+    now - lastEngineMemoryTrimAt < ENGINE_MEMORY_TRIM_DEDUP_MS
+  ) {
+    return;
+  }
+  lastEngineMemoryTrimAt = now;
+  lastEngineMemoryTrimAdapterRef = adapterRef;
   try {
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('kora:engine-memory-trim'));
@@ -1052,6 +1129,8 @@ export async function unloadAllLocalLlm(options?: {
     auxIdleUnloadTimer = null;
   }
   lastLoadedSignature = '';
+  lastLoadedReadyAt = 0;
+  lastLoadedReadyMeta = null;
   setActiveLiteRtRuntimeInfo(null);
   setActiveLlamaRuntimeInfo(null);
   if (!options?.excludeAiCore && activeAiCoreRuntimeInfo?.loaded) {
@@ -1060,12 +1139,15 @@ export async function unloadAllLocalLlm(options?: {
       loaded: false,
     });
   }
-  dispatchEngineMemoryTrim();
-  if (!isNativeAndroidApp()) return;
+  if (!isNativeAndroidApp()) {
+    invalidateEngineStatusCache();
+    dispatchEngineMemoryTrim();
+    return;
+  }
   await withLocalEngineLock(async () => {
     const excludeAiCore = Boolean(options?.excludeAiCore);
     const excludeSd = Boolean(options?.excludeSd) || activeImageRequests > 0;
-    const preStatus = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
+    const preStatus = await getCachedEngineStatus({ light: true }).catch(() => null);
     if (
       preStatus &&
       !preStatus.llamaRunning &&
@@ -1073,19 +1155,26 @@ export async function unloadAllLocalLlm(options?: {
       (excludeAiCore || !preStatus.aiCoreLoaded) &&
       (excludeSd || !preStatus.sdRunning)
     ) {
+      invalidateEngineStatusCache();
       return;
     }
+    invalidateEngineStatusCache();
+    dispatchEngineMemoryTrim();
     try {
       await KoraOnDevice.unloadAllLocalEngines({
         excludeAiCore,
         excludeSd,
       });
+      if (!excludeAiCore && !excludeSd) {
+        lastCleanUnloadAt = Date.now();
+        lastCleanUnloadAdapterRef = getCoreAiAdapters().nativeBridge.KoraOnDevice;
+      }
       return;
     } catch {
       // Fallback for older APKs before native reinstall
     }
     try {
-      const status = preStatus || (await KoraOnDevice.getEngineStatus({ light: true }));
+      const status = preStatus || (await getCachedEngineStatus({ light: true, forceRefresh: true }));
       if (status.llamaRunning) {
         await KoraOnDevice.stopLlamaServer().catch(() => {});
       }
@@ -1095,11 +1184,11 @@ export async function unloadAllLocalLlm(options?: {
       if (!excludeAiCore && status.aiCoreLoaded) {
         await KoraOnDevice.unloadAiCoreModel().catch(() => {});
       }
+      invalidateEngineStatusCache();
     } catch {
       // Ignore errors when already unloaded
     }
   });
-  dispatchEngineMemoryTrim();
 }
 
 /**
@@ -1124,7 +1213,9 @@ export function handleRemoteApiSwitchMemoryCleanup(
   }
 }
 
-async function readAvailableRamSnapshot(): Promise<{
+async function readAvailableRamSnapshot(
+  existingStatus?: OnDeviceEngineStatus | null
+): Promise<{
   freeRamGB: number | null;
   lowMemory: boolean;
 }> {
@@ -1142,8 +1233,14 @@ async function readAvailableRamSnapshot(): Promise<{
   } catch {
     // Fallback to light engine status
   }
+  if (typeof existingStatus?.freeRamGB === 'number' && existingStatus.freeRamGB > 0) {
+    return {
+      freeRamGB: existingStatus.freeRamGB,
+      lowMemory: Boolean(existingStatus.lowMemory),
+    };
+  }
   try {
-    const st = await KoraOnDevice.getEngineStatus({ light: true });
+    const st = await getCachedEngineStatus({ light: true });
     if (typeof st?.freeRamGB === 'number' && st.freeRamGB > 0) {
       return {
         freeRamGB: st.freeRamGB,
@@ -1207,7 +1304,7 @@ export async function ensureLocalLlmLoaded(
     }
 
     if (settings.activeLlmRuntime === 'aicore') {
-      const status = await KoraOnDevice.getEngineStatus({ light: true });
+      const status = await getCachedEngineStatus({ light: true });
       syncActiveAiCoreRuntimeFromStatus(status);
       syncActiveLiteRtRuntimeFromStatus(status);
       syncActiveLlamaRuntimeFromStatus(status);
@@ -1219,7 +1316,7 @@ export async function ensureLocalLlmLoaded(
         if (!guard.autoRamGuard) {
           shouldUnloadCompeting = !guard.allowAiCoreCoexistWhenRamHigh;
         } else {
-          const ram = await readAvailableRamSnapshot();
+          const ram = await readAvailableRamSnapshot(status);
           const hasHighRam =
             !ram.lowMemory && ram.freeRamGB !== null && ram.freeRamGB >= guard.ramThresholdGB;
           shouldUnloadCompeting = !(guard.allowAiCoreCoexistWhenRamHigh && hasHighRam);
@@ -1228,6 +1325,7 @@ export async function ensureLocalLlmLoaded(
 
       if (shouldUnloadCompeting) {
         lastLoadedSignature = '';
+        invalidateEngineStatusCache();
         setActiveLiteRtRuntimeInfo(null);
         setActiveLlamaRuntimeInfo(null);
         dispatchEngineMemoryTrim();
@@ -1303,53 +1401,117 @@ export async function ensureLocalLlmLoaded(
       settings,
       isLiteRt
     );
-
-    const status = await KoraOnDevice.getEngineStatus({ light: true });
-    setLocalLlmAuthToken(status?.localApiToken, parsePortFromBaseUrl(status?.llamaBaseUrl));
-    syncActiveLiteRtRuntimeFromStatus(status);
-    syncActiveLlamaRuntimeFromStatus(status);
-    if (
-      isLiteRt &&
-      status.liteRtLoaded &&
-      status.liteRtLoadedPath === target.filePath &&
-      (!wantLiteRtVision || status.liteRtHasVision) &&
-      matchesLoadedLiteRtBackend(status.liteRtBackend || '', settings.liteRtBackend || 'gpu') &&
-      Boolean(status.liteRtSpeculative) === Boolean(settings.liteRtSpeculativeDecoding) &&
-      (!lastLoadedSignature || lastLoadedSignature === desiredSignature)
-    ) {
-      lastLoadedSignature = desiredSignature;
-      return;
-    }
     const rawDraftPath = (settings.llamaDraftModelPath || '').trim();
     const expectedDraftPath =
       rawDraftPath && rawDraftPath.toLowerCase() !== target.filePath.trim().toLowerCase()
         ? rawDraftPath
         : '';
+    const adapterRef = getCoreAiAdapters().nativeBridge.KoraOnDevice;
+    const nowMs = Date.now();
+
+    // ML-15: Short-TTL ready-state fast path when the exact model signature was just verified/loaded
     if (
-      !isLiteRt &&
-      status.llamaRunning &&
-      status.llamaLoadedPath === target.filePath &&
-      (status.llamaLoadedDraftPath || '').trim() === expectedDraftPath &&
-      (!lastLoadedSignature || lastLoadedSignature === desiredSignature)
+      lastLoadedSignature === desiredSignature &&
+      lastLoadedReadyMeta &&
+      cachedEngineStatusAdapterRef === adapterRef &&
+      nowMs - lastLoadedReadyAt < ENGINE_STATUS_CACHE_TTL_MS &&
+      lastLoadedReadyMeta.signature === desiredSignature &&
+      lastLoadedReadyMeta.isLiteRt === isLiteRt &&
+      lastLoadedReadyMeta.modelPath === target.filePath &&
+      (!wantLiteRtVision || lastLoadedReadyMeta.wantLiteRtVision) &&
+      (isLiteRt ||
+        (lastLoadedReadyMeta.expectedDraftPath === expectedDraftPath &&
+          (desiredMmprojPath
+            ? lastLoadedReadyMeta.desiredMmprojPath === desiredMmprojPath
+            : settings.llamaMmprojModelId !== 'off' || !lastLoadedReadyMeta.desiredMmprojPath)))
     ) {
-      const loadedMmproj = status.llamaLoadedMmprojPath || '';
-      if (desiredMmprojPath) {
-        if (loadedMmproj === desiredMmprojPath && status.llamaHasVision) {
+      return;
+    }
+
+    // MM-13: Reuse clean post-unload state when unloadAllLocalLlm just reclaimed all engines in the same switch flow
+    const justCleanlyUnloadedAll =
+      lastCleanUnloadAt > 0 &&
+      lastCleanUnloadAdapterRef === adapterRef &&
+      nowMs - lastCleanUnloadAt < ENGINE_CLEAN_UNLOAD_REUSE_MS;
+
+    let status: OnDeviceEngineStatus | null = null;
+    if (!justCleanlyUnloadedAll) {
+      status = await getCachedEngineStatus({ light: true });
+      setLocalLlmAuthToken(status?.localApiToken, parsePortFromBaseUrl(status?.llamaBaseUrl));
+      syncActiveLiteRtRuntimeFromStatus(status);
+      syncActiveLlamaRuntimeFromStatus(status);
+      if (
+        isLiteRt &&
+        status.liteRtLoaded &&
+        status.liteRtLoadedPath === target.filePath &&
+        (!wantLiteRtVision || status.liteRtHasVision) &&
+        matchesLoadedLiteRtBackend(status.liteRtBackend || '', settings.liteRtBackend || 'gpu') &&
+        Boolean(status.liteRtSpeculative) === Boolean(settings.liteRtSpeculativeDecoding) &&
+        (!lastLoadedSignature || lastLoadedSignature === desiredSignature)
+      ) {
+        lastLoadedSignature = desiredSignature;
+        lastLoadedReadyAt = Date.now();
+        cachedEngineStatusAdapterRef = adapterRef;
+        lastLoadedReadyMeta = {
+          signature: desiredSignature,
+          isLiteRt: true,
+          modelPath: target.filePath,
+          wantLiteRtVision: Boolean(status.liteRtHasVision),
+          expectedDraftPath: '',
+          desiredMmprojPath: '',
+          mmprojDisabled: false,
+        };
+        return;
+      }
+      if (
+        !isLiteRt &&
+        status.llamaRunning &&
+        status.llamaLoadedPath === target.filePath &&
+        (status.llamaLoadedDraftPath || '').trim() === expectedDraftPath &&
+        (!lastLoadedSignature || lastLoadedSignature === desiredSignature)
+      ) {
+        const loadedMmproj = status.llamaLoadedMmprojPath || '';
+        if (desiredMmprojPath) {
+          if (loadedMmproj === desiredMmprojPath && status.llamaHasVision) {
+            lastLoadedSignature = desiredSignature;
+            lastLoadedReadyAt = Date.now();
+            cachedEngineStatusAdapterRef = adapterRef;
+            lastLoadedReadyMeta = {
+              signature: desiredSignature,
+              isLiteRt: false,
+              modelPath: target.filePath,
+              wantLiteRtVision: false,
+              expectedDraftPath,
+              desiredMmprojPath: loadedMmproj,
+              mmprojDisabled: false,
+            };
+            return;
+          }
+        } else if (settings.llamaMmprojModelId !== 'off' || !loadedMmproj) {
           lastLoadedSignature = desiredSignature;
+          lastLoadedReadyAt = Date.now();
+          cachedEngineStatusAdapterRef = adapterRef;
+          lastLoadedReadyMeta = {
+            signature: desiredSignature,
+            isLiteRt: false,
+            modelPath: target.filePath,
+            wantLiteRtVision: false,
+            expectedDraftPath,
+            desiredMmprojPath: loadedMmproj,
+            mmprojDisabled: settings.llamaMmprojModelId === 'off',
+          };
           return;
         }
-      } else if (settings.llamaMmprojModelId !== 'off' || !loadedMmproj) {
-        lastLoadedSignature = desiredSignature;
-        return;
       }
     }
 
     // Trim WebView buffers and unload any competing local engine first (skip when already clean)
     lastLoadedSignature = '';
+    invalidateEngineStatusCache();
     setActiveLiteRtRuntimeInfo(null);
     setActiveLlamaRuntimeInfo(null);
     const hasAnyLoadedEngine = Boolean(
-      status.llamaRunning || status.liteRtLoaded || status.sdRunning || status.aiCoreLoaded
+      status && (status.llamaRunning || status.liteRtLoaded || status.sdRunning || status.aiCoreLoaded)
     );
     if (hasAnyLoadedEngine) {
       dispatchEngineMemoryTrim();
@@ -1357,8 +1519,8 @@ export async function ensureLocalLlmLoaded(
       try {
         await KoraOnDevice.unloadAllLocalEngines();
       } catch {
-        if (status.llamaRunning) await KoraOnDevice.stopLlamaServer().catch(() => {});
-        if (status.liteRtLoaded) await KoraOnDevice.unloadLiteRtModel().catch(() => {});
+        if (status?.llamaRunning) await KoraOnDevice.stopLlamaServer().catch(() => {});
+        if (status?.liteRtLoaded) await KoraOnDevice.unloadLiteRtModel().catch(() => {});
       }
     }
 
@@ -1375,42 +1537,74 @@ export async function ensureLocalLlmLoaded(
             : `로컬 모델 자동 로드 중: ${target.fileName}`
     );
 
-    if (isLiteRt) {
-      const requestedLiteRtCtx = getRequestedLiteRtContextSize(settings);
-      const liteRes = await KoraOnDevice.loadLiteRtModel({
-        modelPath: target.filePath,
-        backend: settings.liteRtBackend || 'gpu',
-        maxTokens: requestedLiteRtCtx,
-        threads: settings.nThreads,
-        enableVision: wantLiteRtVision,
-        enableSpeculative: Boolean(settings.liteRtSpeculativeDecoding),
-      });
-      setLocalLlmAuthToken(liteRes?.localApiToken, parsePortFromBaseUrl(liteRes?.baseUrl) ?? 8080);
-      updateLiteRtRuntimeInfoFromLoadResult(liteRes);
-      if (liteRes.contextFallbackApplied && liteRes.contextFallbackReason) {
-        onStatus?.(liteRes.contextFallbackReason);
-      }
-    } else {
-      const startRes = await KoraOnDevice.startLlamaServer(
-        buildStartLlamaParams(target.filePath, settings, {
-          mmprojPath: desiredMmprojPath,
-        })
-      );
-      setLocalLlmAuthToken(startRes?.localApiToken, startRes?.port);
-      updateLlamaRuntimeInfoFromStartResult(startRes, settings.contextSize);
-      if (startRes.fallbackReason) {
-        onStatus?.(
-          `${startRes.backend || '로컬 백엔드'} 로드됨 (${startRes.fallbackReason})`
+    try {
+      if (isLiteRt) {
+        const requestedLiteRtCtx = getRequestedLiteRtContextSize(settings);
+        const liteRes = await KoraOnDevice.loadLiteRtModel({
+          modelPath: target.filePath,
+          backend: settings.liteRtBackend || 'gpu',
+          maxTokens: requestedLiteRtCtx,
+          threads: settings.nThreads,
+          enableVision: wantLiteRtVision,
+          enableSpeculative: Boolean(settings.liteRtSpeculativeDecoding),
+        });
+        setLocalLlmAuthToken(liteRes?.localApiToken, parsePortFromBaseUrl(liteRes?.baseUrl) ?? 8080);
+        updateLiteRtRuntimeInfoFromLoadResult(liteRes);
+        if (liteRes.contextFallbackApplied && liteRes.contextFallbackReason) {
+          onStatus?.(liteRes.contextFallbackReason);
+        }
+        invalidateEngineStatusCache();
+        lastEngineMemoryTrimAt = 0;
+        lastLoadedSignature = desiredSignature;
+        lastLoadedReadyAt = Date.now();
+        cachedEngineStatusAdapterRef = adapterRef;
+        lastLoadedReadyMeta = {
+          signature: desiredSignature,
+          isLiteRt: true,
+          modelPath: target.filePath,
+          wantLiteRtVision: Boolean(liteRes.hasVision || wantLiteRtVision),
+          expectedDraftPath: '',
+          desiredMmprojPath: '',
+          mmprojDisabled: false,
+        };
+      } else {
+        const startRes = await KoraOnDevice.startLlamaServer(
+          buildStartLlamaParams(target.filePath, settings, {
+            mmprojPath: desiredMmprojPath,
+          })
         );
-      } else if (startRes.contextSize && startRes.contextSize < settings.contextSize) {
-        onStatus?.(
-          `메모리 보호를 위해 GGUF 컨텍스트가 ${settings.contextSize} → ${startRes.contextSize}으로 자동 조정되었습니다.`
-        );
-      } else if (startRes.memoryRescueMode) {
-        onStatus?.('대용량 모델 RAM 최적화(CPU mmap) 모드로 로드되었습니다.');
+        setLocalLlmAuthToken(startRes?.localApiToken, startRes?.port);
+        updateLlamaRuntimeInfoFromStartResult(startRes, settings.contextSize);
+        if (startRes.fallbackReason) {
+          onStatus?.(
+            `${startRes.backend || '로컬 백엔드'} 로드됨 (${startRes.fallbackReason})`
+          );
+        } else if (startRes.contextSize && startRes.contextSize < settings.contextSize) {
+          onStatus?.(
+            `메모리 보호를 위해 GGUF 컨텍스트가 ${settings.contextSize} → ${startRes.contextSize}으로 자동 조정되었습니다.`
+          );
+        } else if (startRes.memoryRescueMode) {
+          onStatus?.('대용량 모델 RAM 최적화(CPU mmap) 모드로 로드되었습니다.');
+        }
+        invalidateEngineStatusCache();
+        lastEngineMemoryTrimAt = 0;
+        lastLoadedSignature = desiredSignature;
+        lastLoadedReadyAt = Date.now();
+        cachedEngineStatusAdapterRef = adapterRef;
+        lastLoadedReadyMeta = {
+          signature: desiredSignature,
+          isLiteRt: false,
+          modelPath: target.filePath,
+          wantLiteRtVision: false,
+          expectedDraftPath,
+          desiredMmprojPath: startRes?.mmprojPath || desiredMmprojPath || '',
+          mmprojDisabled: settings.llamaMmprojModelId === 'off',
+        };
       }
+    } catch (loadErr) {
+      invalidateEngineStatusCache();
+      throw loadErr;
     }
-    lastLoadedSignature = desiredSignature;
   });
 }
 
@@ -1525,6 +1719,7 @@ export async function preemptAuxiliaryTasksForMainChat(): Promise<void> {
     activeAuxRuntimeKind = null;
     if (auxKind === 'aicore') {
       await withLocalEngineLock(async () => {
+        invalidateEngineStatusCache();
         await KoraOnDevice.unloadAiCoreModel().catch(() => {});
         if (activeAiCoreRuntimeInfo?.loaded) {
           setActiveAiCoreRuntimeInfo({ ...activeAiCoreRuntimeInfo, loaded: false });
@@ -1787,6 +1982,7 @@ async function unloadAuxEngineNow(
   activeAuxMainRuntimeKind = null;
   if (auxKind === 'aicore' && mainWasLocalAndIntact) {
     await withLocalEngineLock(async () => {
+      invalidateEngineStatusCache();
       await KoraOnDevice.unloadAiCoreModel().catch(() => {});
       if (activeAiCoreRuntimeInfo?.loaded) {
         setActiveAiCoreRuntimeInfo({ ...activeAiCoreRuntimeInfo, loaded: false });
@@ -2129,14 +2325,14 @@ export async function runWithMlKitCoordinator<T>(options: {
 
     const isLightweightTts = options.feature === 'text_to_speech';
     if (!isLightweightTts) {
-      const status = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
+      const status = await getCachedEngineStatus({ light: true }).catch(() => null);
       const hasCompetingLocal = Boolean(status?.llamaRunning || status?.liteRtLoaded);
       if (hasCompetingLocal) {
         let shouldUnload = false;
         if (!guard.autoRamGuard) {
           shouldUnload = !guard.allowAiCoreCoexistWhenRamHigh;
         } else {
-          const ram = await readAvailableRamSnapshot();
+          const ram = await readAvailableRamSnapshot(status);
           const highRam =
             !ram.lowMemory && ram.freeRamGB !== null && ram.freeRamGB >= guard.ramThresholdGB;
           shouldUnload = !(guard.allowAiCoreCoexistWhenRamHigh && highRam);
@@ -2218,6 +2414,7 @@ export async function reloadLocalLlmWithLifecycle(
         throw new Error('현재 로컬 이미지 생성(SD)이 진행 중입니다. 이미지 생성이 끝난 뒤 다시 시도해 주세요.');
       }
       lastLoadedSignature = '';
+      invalidateEngineStatusCache();
       setActiveLiteRtRuntimeInfo(null);
       setActiveLlamaRuntimeInfo(null);
       dispatchEngineMemoryTrim();
@@ -2232,40 +2429,49 @@ export async function reloadLocalLlmWithLifecycle(
         targetModel.format === 'LITERT' ||
         /\.(litertlm|task)$/i.test(targetModel.fileName);
 
-      if (isLiteRt) {
-        const res = await KoraOnDevice.loadLiteRtModel({
-          modelPath: targetModel.filePath!,
-          backend: settings.liteRtBackend || 'gpu',
-          maxTokens: getRequestedLiteRtContextSize(settings),
-          threads: settings.nThreads,
-          enableSpeculative: Boolean(settings.liteRtSpeculativeDecoding),
+      try {
+        if (isLiteRt) {
+          const res = await KoraOnDevice.loadLiteRtModel({
+            modelPath: targetModel.filePath!,
+            backend: settings.liteRtBackend || 'gpu',
+            maxTokens: getRequestedLiteRtContextSize(settings),
+            threads: settings.nThreads,
+            enableSpeculative: Boolean(settings.liteRtSpeculativeDecoding),
+          });
+          setLocalLlmAuthToken(res?.localApiToken, parsePortFromBaseUrl(res?.baseUrl) ?? 8080);
+          updateLiteRtRuntimeInfoFromLoadResult(res);
+          invalidateEngineStatusCache();
+          lastEngineMemoryTrimAt = 0;
+          lastLoadedSignature = buildLocalLlmLoadSignature(
+            targetModel.filePath!,
+            settings,
+            true
+          );
+          return { engine: 'litert' as const, res };
+        }
+
+        const resolvedMmproj = resolveMmprojPathForModel(settings, models, targetModel, {
+          requireVision: false,
         });
-        setLocalLlmAuthToken(res?.localApiToken, parsePortFromBaseUrl(res?.baseUrl) ?? 8080);
-        updateLiteRtRuntimeInfoFromLoadResult(res);
+        const res = await KoraOnDevice.startLlamaServer(
+          buildStartLlamaParams(targetModel.filePath!, settings, {
+            mmprojPath: resolvedMmproj,
+          })
+        );
+        setLocalLlmAuthToken(res?.localApiToken, res?.port);
+        updateLlamaRuntimeInfoFromStartResult(res, settings.contextSize);
+        invalidateEngineStatusCache();
+        lastEngineMemoryTrimAt = 0;
         lastLoadedSignature = buildLocalLlmLoadSignature(
           targetModel.filePath!,
           settings,
-          true
+          false
         );
-        return { engine: 'litert' as const, res };
+        return { engine: 'llama' as const, res };
+      } catch (reloadErr) {
+        invalidateEngineStatusCache();
+        throw reloadErr;
       }
-
-      const resolvedMmproj = resolveMmprojPathForModel(settings, models, targetModel, {
-        requireVision: false,
-      });
-      const res = await KoraOnDevice.startLlamaServer(
-        buildStartLlamaParams(targetModel.filePath!, settings, {
-          mmprojPath: resolvedMmproj,
-        })
-      );
-      setLocalLlmAuthToken(res?.localApiToken, res?.port);
-      updateLlamaRuntimeInfoFromStartResult(res, settings.contextSize);
-      lastLoadedSignature = buildLocalLlmLoadSignature(
-        targetModel.filePath!,
-        settings,
-        false
-      );
-      return { engine: 'llama' as const, res };
     });
   } finally {
     activeLlmRequests = Math.max(0, activeLlmRequests - 1);
@@ -2314,13 +2520,14 @@ export async function dedicateResourcesForLocalImageGeneration(options?: {
   // Fast-path: when no local LLM/LiteRT/AICore/MLKit is active (regardless of whether sd-server is warm or cold),
   // skip ML Kit cancel RPCs, WebView cache clears, GC, and unload sleeps immediately.
   if (activeLlmRequests === 0 && activeAuxRequests === 0 && activeMlKitRequests === 0) {
-    const fastStatus = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
+    const fastStatus = await getCachedEngineStatus({ light: true }).catch(() => null);
     if (
       fastStatus &&
       !fastStatus.llamaRunning &&
       !fastStatus.liteRtLoaded &&
       !fastStatus.aiCoreLoaded
     ) {
+      invalidateEngineStatusCache();
       return;
     }
   }
@@ -2372,6 +2579,7 @@ export async function dedicateResourcesForLocalImageGeneration(options?: {
   // Stage 2 & 3: Unload GGUF, LiteRT-LM, AICore & ML Kit GenAI inside global engine lock
   await withLocalEngineLock(async () => {
     lastLoadedSignature = '';
+    invalidateEngineStatusCache();
     mainModelSwappedOutForAux = false;
     activeAuxRuntimeKind = null;
     activeAuxMainRuntimeKind = null;
@@ -2399,7 +2607,7 @@ export async function dedicateResourcesForLocalImageGeneration(options?: {
 
     // Stage 4: Verify memory release completion before returning to SD txt2img
     for (let attempt = 0; attempt < 3; attempt++) {
-      const status = await KoraOnDevice.getEngineStatus({ light: true }).catch(() => null);
+      const status = await getCachedEngineStatus({ light: true, forceRefresh: true }).catch(() => null);
       if (!status) break;
       const stillLoaded =
         Boolean(status.llamaRunning) ||
@@ -2426,7 +2634,7 @@ export async function dedicateResourcesForLocalImageGeneration(options?: {
         await new Promise((resolve) => window.setTimeout(resolve, 120));
       }
     }
-    dispatchEngineMemoryTrim();
+    invalidateEngineStatusCache();
   });
 }
 
@@ -2471,6 +2679,7 @@ export async function runWithImageBackendLifecycle<T>(
   } finally {
     if (acquiredImageSlot) {
       activeImageRequests = Math.max(0, activeImageRequests - 1);
+      invalidateEngineStatusCache();
       if (activeImageRequests === 0 && typeof document !== 'undefined') {
         delete document.documentElement.dataset.sdGenerating;
       }
