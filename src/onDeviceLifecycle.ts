@@ -944,7 +944,6 @@ function buildLocalLlmLoadSignature(
     llamaMaxMemoryMode: settings.llamaMaxMemoryMode !== false,
     llamaParallelSlots: settings.llamaParallelSlots ?? 1,
     llamaReasoningFormat: settings.llamaReasoningFormat ?? 'deepseek',
-    enableThinking: settings.enableThinking !== false,
     llamaVulkanSafeMode: settings.llamaVulkanSafeMode !== false,
     llamaThreads: typeof settings.llamaThreads === 'number' ? settings.llamaThreads : 0,
     llamaThreadsBatch:
@@ -1559,15 +1558,13 @@ export async function runWithLocalLlmLifecycle<T>(
       settings.activeLlmRuntime === 'litert_native' ||
       settings.activeLlmRuntime === 'aicore');
 
-  // Preempt active background/auxiliary tasks on explicit user chat/generation turn
-  if (options?.activityKind !== 'ltm' && (activeAuxRequests > 0 || activeAuxRuntimeKind !== null)) {
-    if (mainModelSwappedOutForAux) {
-      options?.onStatus?.('메인 모델 복귀 중…');
-    }
-    await preemptAuxiliaryTasksForMainChat().catch(() => undefined);
-  }
-
   if (!isLocal) {
+    if (options?.activityKind !== 'ltm' && (activeAuxRequests > 0 || activeAuxRuntimeKind !== null)) {
+      if (mainModelSwappedOutForAux) {
+        options?.onStatus?.('메인 모델 복귀 중…');
+      }
+      await preemptAuxiliaryTasksForMainChat().catch(() => undefined);
+    }
     return await task();
   }
 
@@ -1581,6 +1578,13 @@ export async function runWithLocalLlmLifecycle<T>(
   const activityId = pushLocalActivity(kind, label);
 
   try {
+    // Preempt active background/auxiliary tasks on explicit user chat/generation turn
+    if (options?.activityKind !== 'ltm' && (activeAuxRequests > 0 || activeAuxRuntimeKind !== null)) {
+      if (mainModelSwappedOutForAux) {
+        options?.onStatus?.('메인 모델 복귀 중…');
+      }
+      await preemptAuxiliaryTasksForMainChat().catch(() => undefined);
+    }
     await ensureLocalLlmLoaded(settings, models, options?.onStatus, {
       requireVision: options?.requireVision,
       explicitMmprojModelId: options?.explicitMmprojModelId,
